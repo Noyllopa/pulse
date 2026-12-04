@@ -1432,34 +1432,120 @@
     syncEditorClass();
   }
 
-  /* 搜索壳(返回钮 + 搜索框)该不该收起。判据一句话:分类条离屏顶还有几像素。
-     站点正是"到顶"那一刻给 .module-page-fragment 挂 fixed,两者同一帧换 ——
-     壳收下去、条子接上,中间不留空档。
-     实现上顶边只能自己记账(在常规流里读一次 rect,钉住时 rect 恒为 0 读不到真值),
-     然后 记到的文档顶边 - scrollY 与 6 比。前两版各栽在一半:
-       - 直接读站点的 fixed 类:那个类由站点写、摘得比我们这次求值晚,快速上滑停手时
-         最后一帧看到的还是 fixed=true,收起态就被留在 on(2026-09-30"上滑过快,搜索框回不来");
-       - 账是对的,但拿它去跟"壳的底边"比:壳是 sticky 的,`offsetTop - scrollY + offsetHeight`
-         得到的是它在**文档里**的底边(实测 58),而 `文档顶边 - scrollY` 是**视口**坐标,
-         两个坐标系混着比再加 10+24 的提前量,阈值抬到 92 —— 这条页分类条本来只从文档 68
-         起头,于是 y=0 就判成"到顶",一进去壳就是收着的、上滑也回不来(2026-10-02 用户报的这条)。
-     没有分类条(或没有搜索壳)的页面一律不收 —— 那等于把改关键词的入口弄丢。 */
-  var FRAG_TOP_LEAD = 6;
-  var fragDocTop = null;
-  function searchHeadAtTop() {
-    var shell = document.querySelector('.ntop-nav');
-    var bar = document.querySelector('.m-top-nav');
-    if (!shell || !bar) { fragDocTop = null; return false; }
-    var frag = (bar.closest && bar.closest('.module-page-fragment')) || bar;
-    var r = frag.getBoundingClientRect();
-    var y = window.pageYOffset || document.documentElement.scrollTop || 0;
-    /* 记账只在常规流里做:条子被钉住时 rect 恒为 0,读不到它真实的位置。
-       站点摘 fixed 的时机排在我们这次求值之后 —— 那一帧类还在、rect 也还是 0,
-       跳过记账正好躲开它,判据用的是上一次记到的文档坐标。 */
-    if (r.height && !frag.classList.contains('fixed')) fragDocTop = r.top + y;
-    if (fragDocTop === null) return frag.classList.contains('fixed');
-    // 两个量都在视口里比:差几像素就到顶,与站点挂 fixed 那一刻对齐
-    return fragDocTop - y <= FRAG_TOP_LEAD;
+  /* ===== 文档撑高层:挂在 <html> 末尾的一段空白,保证某个滚动位置在"列表清空的空窗期"仍然有效 =====
+     站点换分组、从正文返回时都会把整列清掉再重建(实测换分组 127ms 内文档高 7011→854),
+     这几百毫秒里 scrollY 大于文档能给的,浏览器会把它夹回去 —— 夹回去了再想拨回来就是一跳。
+     撑高层让文档"暂时够高",位置从头到尾不失效;等真内容长到够高,padCheck 把它收走。
+     挂在 documentElement 上(与悬浮件同一挂法),不受 #app 那一堆版式规则影响。 */
+  var docPad = null;   // {el, h, need}
+  function naturalDocH() {
+    return (document.documentElement.scrollHeight || 0) - (docPad ? docPad.h : 0);
+  }
+  function padTo(need) {
+    var h = Math.max(0, Math.ceil(need - naturalDocH()));
+    if (!h) { padClear(); return; }
+    if (!docPad) padCreate();
+    docPad.need = need;
+    if (docPad.h !== h) { docPad.el.style.height = h + 'px'; docPad.h = h; }
+  }
+  /* "至少垫这么高":不看当下文档多高,只保证撑高层不矮于 h0(之后 padTo 会按真实缺口收到正好的高度) */
+  function padForce(h0) {
+    if (!docPad) { padCreate(); docPad.h = 0; }
+    if (docPad.h < h0) { docPad.el.style.height = h0 + 'px'; docPad.h = h0; }
+  }
+  function padCreate() {
+    var el = document.createElement('div');
+    el.className = 'bw-doc-pad';
+    document.documentElement.appendChild(el);
+    docPad = {el: el, h: 0, need: 0};
+  }
+  function padClear() {
+    if (!docPad) return;
+    if (docPad.el.parentNode) docPad.el.parentNode.removeChild(docPad.el);
+    docPad = null;
+  }
+  /* 真内容长到够高了就把撑高层收走(refresh 里每次都问一遍:换分组/返回之后内容是一批批长的)。
+     两段逐帧看管进行中不动它:重建期间文档高会来回晃,这一拍够高、下一拍又矮回去,中间撤了就夹位置。 */
+  function padCheck() {
+    if (docPad && !tabHoldRaf && !anchorActive && naturalDocH() >= docPad.need) padClear();
+  }
+
+  /* ===== 吸顶的切换栏上点页签:别跳回页顶 =====
+     站点 PageChannels.clickChannelTab 的最后一句是 `document.scrollingElement.scrollTop = 0`,
+     同一轮里 Vue 还会把整列清空等新结果(实测点下去 127ms 内:scrollY 984→0、卡 15→0、
+     文档高 7011→854,540ms 后新列表才挂上)。栏已经吸顶时这一下读起来就是
+     "切个分组,页面却弹回最顶上、搜索与返回栏又冒出来"(2026-12-05 用户报的这条)。
+     不去拦站点的处理器(curChannel / 路由跳转都得照常发生),只在它前后把场面接住。时序上有三处坑:
+       ① 站点清空列表之后文档只剩一屏高,scrollY 当场被夹回去 —— 所以撑高层必须在
+          capture 阶段(站点处理器**之前**)就先垫上,位置从头到尾不失效;
+       ② 下一帧的 scroll 事件排在 rAF 之前,站点那时判一次吸顶(`fixed = 占位壳.top <= 0`):
+          scrollY 若还是 0,栏会被摘成"未吸顶"再吸回来,闪一下 —— 所以拨回吸顶位要放在
+          **同一个点击任务**的冒泡阶段,不等帧;
+       ③ 之后的几百毫秒逐帧看管(头部的话题卡可能跟着分组换,吸顶位以当下量到的为准),
+          新列表挂上并稳住十几帧就收手;撑高层交给 padCheck。看管期间每帧替站点判一次吸顶
+          (syncBarFixed),不让它等自己那条 100ms 节流的 scroll 监听。
+     栏没吸顶时不管:那时"回页顶、换内容"本来就是对的。
+     用户一碰屏幕就不再拨方向盘(touchstart 监听里作废)。 */
+  function pinnedBar() {
+    /* 此刻真的"钉在视口顶上"的那条切换栏(读几何而不是读 .fixed 类:平板档站点照样挂类,
+       但被 theme.js 压回了流内 / 左侧竖栏,不算)。 */
+    var frag = document.querySelector('.m-top-nav');
+    frag = frag && (frag.closest('.module-page-fragment') || frag);
+    if (!frag) return null;
+    if (window.getComputedStyle(frag).position !== 'fixed') return null;
+    return frag.getBoundingClientRect().top <= 1 ? frag : null;
+  }
+
+  function barPinY() {
+    /* 吸顶期间站点给占位壳 .m-top-nav-wrapper 留着高度,它在文档里的顶边就是这个数;
+       栏在流里时壳高为 0,量不到(null)—— 那时也用不上。
+       向上取整:站点判吸顶是 `壳.top <= 0`,壳的文档顶常带小数(热搜榜页封面高是宽的 49.87%,
+       实测 269.226),取整拨到 269 时壳 top = +0.226,栏就成了"贴着顶却不算吸顶"。 */
+    var ph = document.querySelector('.m-top-nav-wrapper');
+    if (!ph) return null;
+    var r = ph.getBoundingClientRect();
+    if (!r.height) return null;
+    return Math.ceil(r.top + (window.pageYOffset || 0));
+  }
+
+  function listCards() {
+    /* "新列表挂上了没有":搜索结果页看微博卡 .card9,热搜榜那族看榜单行 */
+    return document.querySelectorAll('.card9, .card-list .card4').length;
+  }
+
+  var tabHoldRun = 0, tabHoldRaf = 0, tabHoldPend = null;
+  function tabHoldStep(y) {
+    /* 头部(话题卡之类)跟着分组换,吸顶位会变:以当下量到的为准 */
+    syncBarFixed();
+    var now = barPinY();
+    if (now !== null) y = now;
+    padTo(y + window.innerHeight);
+    if (Math.abs((window.pageYOffset || 0) - y) > 1) window.scrollTo(0, y);
+    return y;
+  }
+  function tabHoldStart(y) {
+    if (tabHoldPend === null) return;
+    y = tabHoldPend;
+    tabHoldPend = null;
+    var run = ++tabHoldRun;
+    if (tabHoldRaf) { cancelAnimationFrame(tabHoldRaf); tabHoldRaf = 0; }
+    /* 同一个点击任务里先拨回去(见上面 ②)。这里不按真实缺口重算撑高层:站点的清空发生在
+       微任务里,此刻列表可能还没倒,算了会把 capture 阶段垫上的那层当场撤掉 —— 交给 rAF 那一拍。 */
+    if (Math.abs((window.pageYOffset || 0) - y) > 1) window.scrollTo(0, y);
+    var t0 = Date.now(), seen = 0;
+    var step = function () {
+      tabHoldRaf = 0;
+      if (run !== tabHoldRun) return;
+      y = tabHoldStep(y);
+      if (Date.now() - t0 > 4000 || (listCards() && ++seen > 12)) { tabHoldRun++; padCheck(); return; }
+      tabHoldRaf = requestAnimationFrame(step);
+    };
+    tabHoldRaf = requestAnimationFrame(step);
+  }
+  function tabHoldStop() {
+    tabHoldRun++;
+    tabHoldPend = null;
+    if (tabHoldRaf) { cancelAnimationFrame(tabHoldRaf); tabHoldRaf = 0; }
   }
 
   function syncFloatChrome(deep, hidden) {
@@ -1512,15 +1598,9 @@
        平板档不打(那条要么整条不出现、要么居中在条带里,位移语义不一样)。 */
     var tbar = document.querySelector('.m-tab-bar.m-bar-panel');
     if (tbar) tbar.classList.toggle('bw-scroll-hide', chrome && !wide && hcls.contains('bw-cardpage'));
-    /* 搜索/热搜条目页:收起左上返回钮与搜索框,让分类条自己顶到屏顶。
-       时机不再跟悬浮件那套锁存 —— 固定 200px 与"分类条到没到顶"根本不对齐
-       (实测这条页分类条在 scrollY≈99 就吸住了,原来要等到 200 才收,
-       中间那 100px 就是用户报的"条已经到顶了搜索框还杵在那儿")。
-       改由 searchHeadAtTop 按分类条自己的位置判,上滑回去也按同一个位置放。
-       只在手机档:平板档这一页没有常驻顶栏(搜索壳不吸顶、分类条改左侧竖栏,
-       见 theme.js 大屏段),没有要收的东西。 */
-    var collapse = !wide && hcls.contains('bw-page-search') && searchHeadAtTop();
-    hcls.toggle('bw-bar-collapse', collapse);
+    /* 搜索/热搜条目页的搜索壳不再由这里收放(2026-12-05):theme.js 把它改回常规流、随内容滑走,
+       分类条滚到屏顶由站点自己的 .fixed 吸顶。原来那套 searchHeadAtTop + html.bw-bar-collapse
+       (淡出壳、再把条从 68 升到 0)连同 theme.js 里的样式一起撤了。 */
   }
 
   /* 站点会把搜索提示换成滚动的"大家都在搜：…",统一成一句朴素的占位 */
@@ -3125,12 +3205,20 @@
 
   /* ---- 搜索/热搜条目页返回时的"内容锚点"复位 ----
      这两页从正文返回时站点把整列重建:实测返回那一帧文档高只有 1132,几百毫秒里长回 8056。
-     浏览器"把滚动恢复回来"这件事落在文档还短的时候,位置被夹住;之后内容一批批长回来 ——
-     用户看到的就是页面上下乱跳(实测盯住的那张卡在视口里 64 → 180 → -1118,
-     反向 1 次、累计 1414px;另有单帧 143px、248px 的几档)。
-     所以不跟它比谁滚得对,改按**内容**复位:离开前记下"视口正中那张卡是谁、它贴在视口哪里",
-     回到这一页后在重建这段时间里不断把那张卡搬回原位,连续几拍都对上了就收手。
-     只管 /search:首页那条流另有窗口化记账(见 refCard / placeMem),不在这儿插手。 */
+     路由器(vue-router 的 scrollBehavior)确实会把 scrollY 恢复成离开时的值,但它落在文档还短、
+     或者列还没重建的时候;而重建出来的列与离开时并不总是一样(实测同一张卡在文档里低了 573px)
+     —— 按滚动量恢复对不上内容。所以改按**内容**复位:离开前记下"视口正中那张卡是谁、它贴在视口哪里",
+     回到这一页后把那张卡搬回原位。
+     只管 /search:首页那条流另有窗口化记账(见 refCard / placeMem),不在这儿插手。
+
+     2026-12-05 重写(用户报"点进正文再返回,页面没有回到原来的位置,且有上下跳动"),逐帧抓到的两处:
+       ① 锚点的视口位置过期。原来"160px 内不重记"把 off 一起冻住了:记完再小滚一下就离开,
+          回来时路由器已经把 scrollY 恢复对了,复位却照着旧 off 再拨一下 —— 实测离开 y=40,
+          回来 187ms 落在 40,212ms 被拨到 0;另一轮偏差 14px。
+       ② 对齐慢一拍。原来 90ms 轮询一次:列表挂上的第一帧画的是错位的内容(实测卡在 786),
+          下一拍才跳回 211。另外返回的头几帧正文页还在,它自己那张卡与锚点同一个 id,
+          第一拍拿它算出 -175 的位移就把正文页滚走了。
+     现在:位置每次滚动都量;逐帧(rAF)对齐,渲染之前就把位移吃掉;只在列表页真挂上之后才动手。 */
   var LIST_PATH = '/search';
   var listAnchor = null, anchorFrozen = null, anchorRun = 0, anchorActive = false;
 
@@ -3139,11 +3227,13 @@
   /* 这一页的"身份"。整条 location.search 不能用:站点在里面塞了 extparam
      (含 display_time、pre_seqid、内网 IP 这些一次一个样),进出这一页时它会被改写,
      拿整串当 key 就永远对不上、复位静默不生效。只取列表本身的两个参数。 */
-  function listKey() {
-    var m = /[?&]containerid=([^&]*)/.exec(location.search);
-    var q = /[?&]q=([^&]*)/.exec(location.search);
-    return location.pathname + '|' + (m ? m[1] : '') + '|' + (q ? q[1] : '');
+  function keyOfRoute(r) {
+    var m = /[?&]containerid=([^&]*)/.exec(r);
+    var q = /[?&]q=([^&]*)/.exec(r);
+    var i = r.indexOf('?');
+    return (i < 0 ? r : r.slice(0, i)) + '|' + (m ? m[1] : '') + '|' + (q ? q[1] : '');
   }
+  function listKey() { return keyOfRoute(location.pathname + location.search); }
 
   function cardIdOf(el) {
     var n = el, v = null;
@@ -3153,64 +3243,148 @@
     return k ? String(k) : null;
   }
 
+  function anchorOff(a) {
+    /* 锚点卡此刻贴在视口哪里;卡已不在文档里(列表重建过)返回 null */
+    var el = a.el;
+    if (!el || !el.isConnected || el.closest('.lite-page-wrap')) return null;
+    var r = el.getBoundingClientRect();
+    return r.height ? Math.round(r.top) : null;
+  }
+
   function noteListAnchor() {
     /* anchorFrozen 期间不记:返回这一趟列表是从空文档重建的,第一拍往往只挂上一两张卡,
        那时扫到的"正中那张"根本不是用户离开时看的那张(实测 off 从 290 被冲成 44,
        复位照着 44 对齐,人看到的就是"位置不对")。 */
     if (anchorActive || anchorFrozen || location.pathname.indexOf(LIST_PATH) !== 0) return;
     var y = window.pageYOffset || 0;
-    // 只在真的滚开一段之后才重记:省掉每帧扫一遍卡片盒
-    if (listAnchor && Math.abs(y - listAnchor.y) < 160) return;
+    /* 锚点卡还在文档里:每次滚动都刷新它此刻的视口位置(一次 rect,不扫卡)。
+       160px 那条只管"要不要换人"—— 换人要扫一遍卡片盒,省掉每帧那一遍才是它的本职。 */
+    var off = listAnchor ? anchorOff(listAnchor) : null;
+    if (off !== null) {
+      listAnchor.off = off;
+      listAnchor.y = y;
+      if (Math.abs(y - listAnchor.sy) < 160) return;
+    }
     var cards = document.querySelectorAll('.card9');
     var mid = window.innerHeight / 2, best = null;
     for (var i = 0; i < cards.length; i++) {
-      var r = cards[i].getBoundingClientRect();
+      var el = cards[i];
+      if (el.closest('.lite-page-wrap')) continue;        // 正文页自己那张卡(返回途中路由已是 /search)
+      var r = el.getBoundingClientRect();
       if (r.height < 40) continue;
-      var id = cardIdOf(cards[i]);
+      var id = cardIdOf(el);
       if (!id) continue;
       var d = Math.abs(r.top + r.height / 2 - mid);
-      if (!best || d < best.d) best = {d: d, id: id, off: Math.round(r.top)};
+      if (!best || d < best.d) best = {d: d, id: id, off: Math.round(r.top), el: el};
     }
-    if (best) listAnchor = {key: listKey(), id: best.id, off: best.off, y: y};
+    if (best) listAnchor = {key: listKey(), id: best.id, off: best.off, y: y, sy: y, el: best.el};
+    else if (listAnchor) listAnchor.y = y;
+  }
+
+  /* 锚点卡:只认列表里的(见 anchorOff 里同一条判据) */
+  function findCard(id) {
+    var cs = document.querySelectorAll('.card9');
+    for (var i = 0; i < cs.length; i++) {
+      if (cs[i].closest('.lite-page-wrap')) continue;
+      if (cardIdOf(cs[i]) === id) return cs[i];
+    }
+    return null;
+  }
+
+  /* 站点的列表组件(Page):$data 里有 cards、原型上有 next()。从根组件广度优先找,找不到回 null。 */
+  function pageVm() {
+    var app = document.getElementById('app');
+    var q = app && app.__vue__ ? [app.__vue__] : [];
+    for (var n = 0; q.length && n < 400; n++) {
+      var v = q.shift();
+      if (!v) continue;
+      if (v.$data && v.$data.cards && typeof v.next === 'function') return v;
+      var kids = v.$children || [];
+      for (var i = 0; i < kids.length; i++) q.push(kids[i]);
+    }
+    return null;
+  }
+
+  /* 它的 next():滚到底自动取下一页走的就是它(实测直接调用卡 17→27)。 */
+  function loadMore() {
+    var v = pageVm();
+    if (v && !v.loading && !v.failed) { try { v.next(); } catch (e) { /* ignore */ } }
+  }
+
+  /* 分组栏的吸顶判定跟着对齐后的位置走:站点那条挂在节流(100ms)的 scroll 监听上,
+     返回后头一两帧栏还按"刚挂载、未吸顶"画着,要等它自己醒。这里替它判一次(与它自己的
+     scroll() 等价,幂等),Dom 更新在微任务里、赶在本帧渲染之前。找不到组件就算了。 */
+  function syncBarFixed() {
+    var ph = document.querySelector('.m-top-nav-wrapper');
+    var v = ph && ph.parentElement && ph.parentElement.__vue__;
+    if (v && typeof v.scroll === 'function' && v.$data && 'fixed' in v.$data) {
+      try { v.scroll(); } catch (e) { /* ignore */ }
+    }
   }
 
   function restoreListAnchor() {
-    var a = anchorFrozen || listAnchor;
-    if (location.pathname.indexOf(LIST_PATH) !== 0) return;
-    if (!a || a.key !== listKey()) { anchorFrozen = null; return; }
+    /* 不在列表页上:什么都不做,**冻着的锚点要留着**。离开列表去正文那一刻,routeChanged 刚把锚点冻住,
+       紧接着就会走到这里(同一段里 build/refresh/restoreListAnchor 连着调)—— 在这儿清掉它,
+       返回时就再没有锚点可用(2026-12-05 重写时踩过:返回后逐帧对齐一轮都没活过)。 */
+    if (!isListRoute(location.pathname)) return;
+    var a = anchorFrozen;
+    if (!a || a.key !== listKey()) { anchorFrozen = null; return; }   // 回到的不是冻着的那个列表
     var run = ++anchorRun;
-    var deadline = Date.now() + 3000, still = 0, lastH = -1;
     anchorActive = true;
-    var find = function () {
-      var cs = document.querySelectorAll('.card9');
-      for (var i = 0; i < cs.length; i++) if (cardIdOf(cs[i]) === a.id) return cs[i];
-      return null;
+    var t0 = Date.now(), still = 0, el = null, lastMore = 0, lastFix = Date.now();
+    /* "这一页挂上了没有":路由先变、DOM 后换。popstate 那一刻文档里还是上一页,那一拍量到的任何卡
+       都不是锚点。判据用列表组件(Page)自己那一列:它的 cards 被换成别的数组(重建 / 还原缓存 /
+       清空)才算换过页 —— 同路径只换查询串时站点**复用**同一个组件、同一批 DOM 节点,
+       按"节点还在不在"判会永远等下去。正文页的壳(.lite-page-wrap)没拆之前也不动手。 */
+    var vm0 = pageVm(), oldCards = vm0 && vm0.cards;
+    var wait = function () {
+      if (document.querySelector('.lite-page-wrap')) return true;
+      var vm = pageVm();
+      if (!vm) return !oldCards;                      // 上一页本来就没有这一列(正文页):等列表组件挂上
+      return vm === vm0 && vm.cards === oldCards;     // 还是离开前那一列,没换过
     };
-    var stop = function () {
-      if (run !== anchorRun) return;
+    var stop = function (keepPad) {
+      if (run !== anchorRun) return;                 // 被新一轮/用户接手顶掉了:他们自己收尾
       anchorActive = false;
       anchorFrozen = null;
+      if (keepPad) padCheck(); else padClear();
     };
     var step = function () {
-      if (run !== anchorRun) return;                    // 被新一轮/用户接手顶掉了
-      if (Date.now() > deadline) { stop(); return; }
-      var el = find();
-      if (!el) { setTimeout(step, 90); return; }        // 那一页还没重建到这张卡
-      var delta = Math.round(el.getBoundingClientRect().top - a.off);
-      if (Math.abs(delta) > 6) {
-        window.scrollBy(0, delta);
-        still = 0;
-      } else {
-        /* 对上还要看文档高稳不稳:重建那几百毫秒里图片陆续解码完成,
-           内容会被再推一次(实测刚对齐就又被推走 266px)。两样都稳三拍才收手。 */
-        var h = document.documentElement.scrollHeight;
-        if (h === lastH) still++; else still = 0;
-        lastH = h;
-        if (still >= 3) { stop(); return; }
+      if (run !== anchorRun) return;
+      /* 硬上限 6s;对上之后还要再看管 1.5s:站点回到这一页时常把缓存的那一列瞬间还原,
+         ~500ms 后又重新拉第一页整列换掉(实测返回后 520ms 卡 21→11),那一换内容还会挪一次。 */
+      if (Date.now() - t0 > 6000 || !isListRoute(location.pathname) || a.key !== listKey()) { stop(still > 0); return; }
+      if (wait()) { requestAnimationFrame(step); return; }
+      var vh = window.innerHeight, y = window.pageYOffset || 0;
+      if (!el || !el.isConnected) el = findCard(a.id);
+      if (el) {
+        var r = el.getBoundingClientRect();
+        var delta = Math.round(r.top - a.off);
+        /* 文档至少要有"卡的文档顶 + 一屏 - off"那么高,这张卡才停得回原位:返回后站点只重建了第一页,
+           锚点卡恰好靠页尾时差的那一截由撑高层补上(随后 next() 把下一页取回来,撑高层自动撤)。 */
+        padTo(Math.ceil(r.top + y + vh - a.off));
+        if (Math.abs(delta) > 1) { window.scrollBy(0, delta); still = 0; lastFix = Date.now(); }
+        else {
+          still++;
+          /* 对上了就把账面续上:重建后的列与离开前不一样时 scrollY 会跟着变
+             (实测有一轮 1382→1956),紧接着再离开一次时,深位置那一支要按当下的位置撑 */
+          a.y = Math.round(y);
+          if (listAnchor && listAnchor.key === a.key) { listAnchor.off = a.off; listAnchor.y = a.y; }
+        }
+      } else if (document.querySelector('.card9')) {
+        /* 列表挂上了、锚点卡却不在里面(离开时在很深的位置,重建只到第一页):
+           先把离开时的滚动位置撑住,再让站点继续往下取,取到为止 */
+        padTo(a.y + vh);
+        if (Math.abs(y - a.y) > 1) { window.scrollTo(0, a.y); still = 0; lastFix = Date.now(); }
       }
-      setTimeout(step, 90);
+      /* 还差着高度就催下一页(节流 400ms;到头了它自己会空转) */
+      if (docPad && Date.now() - lastMore > 400) { lastMore = Date.now(); loadMore(); }
+      syncBarFixed();
+      /* 对上了、不需要撑高层、并且 1.5s 内没再挪过,才收手 */
+      if (still >= 10 && !docPad && Date.now() - lastFix > 1500) { stop(true); return; }
+      requestAnimationFrame(step);
     };
-    step();
+    requestAnimationFrame(step);
   }
 
   function refresh() {
@@ -3304,6 +3478,7 @@
       syncGalleryOverlay();
       syncMsgBadge();
       noteListAnchor();
+      padCheck();          /* 撑高层只等到真内容够高为止(见"文档撑高层"那段) */
       clampNineGrid();
       /* 悬浮导航与发博按钮只在四个主 tab 出现,其余一律收掉:
          正文页 / 私信会话(那条输入框在常规流里,胶囊压上去实测重叠 388x39) / 撰写 /
@@ -3402,14 +3577,28 @@
      正好是防抖的 250ms),用户看到的就是"球压在信息流上愣了一下才没"。
      路由键一变就在同一批变异里同步一次,并取消待执行的防抖,不再跑第二遍。 */
   var lastRoute = location.pathname + location.search;
+  function pathOf(r) { var i = r.indexOf('?'); return i < 0 ? r : r.slice(0, i); }
   function routeChanged() {
     var now = location.pathname + location.search;
     if (now === lastRoute) return false;
-    /* 离开列表页那一刻把锚点冻住:回来后重建期间它不能被"当下扫到的那张卡"改写
-       (见 noteListAnchor 的 anchorFrozen 那条注释) */
-    if (isListRoute(lastRoute) && !isListRoute(location.pathname)) {
-      anchorFrozen = listAnchor ? {key: listAnchor.key, id: listAnchor.id, off: listAnchor.off} : null;
+    var prev = lastRoute;
+    /* 列表身份一变就换一页的账(身份 = 路径 + containerid + q,见 keyOfRoute。"同路径只换查询串"
+       也算换页:热搜结果页点话题链接进的话题流同样落在 /search 下)。
+       - 离开一个列表去别处(正文 / 另一个列表):把锚点冻住 —— 回来后重建期间它不能被
+         "当下扫到的那张卡"改写(见 noteListAnchor 的 anchorFrozen 那条注释);
+       - 回到冻着的那个列表:留着,马上 restoreListAnchor 用;
+       - 落到别的列表上:上一份冻着的锚点与这一页无关,清掉,不然 noteListAnchor 一直拒记。 */
+    var kNow = keyOfRoute(now), kPrev = keyOfRoute(prev);
+    if (isListRoute(pathOf(prev)) && kPrev !== kNow && listAnchor && listAnchor.key === kPrev) {
+      var off = anchorOff(listAnchor);            // 列表还在屏上(返回途中 DOM 还没换):用此刻的位置
+      if (off !== null) listAnchor.off = off;
+      anchorFrozen = {key: listAnchor.key, id: listAnchor.id, off: listAnchor.off, y: listAnchor.y};
+    } else if (isListRoute(location.pathname) && !(anchorFrozen && anchorFrozen.key === kNow)) {
+      anchorFrozen = null;
     }
+    /* 换的是路径而不是查询串:上一页留下的撑高层与"切页签看管"作废
+       (换页签 / 列表之间互跳只改查询串,那一层还要留着接住空窗期) */
+    if (location.pathname !== pathOf(prev)) { padClear(); tabHoldStop(); }
     lastRoute = now;
     /* 上一页留下的"上滑收起"锁存不能带进新页面:SPA 换路由常发生在滚动中途,
        新页第一帧的 y 与旧页最后一帧的 y 比较会得出错误的收起态(甚至一路收起)。 */
@@ -3485,10 +3674,31 @@
     }, true);
     /* 用户自己动了手就别再抢:复位那条链一拍内作废。
        anchorFrozen 必须跟着清:被顶掉的 step 有 run 守卫、不会走 stop(),
-       留着它 noteListAnchor 会一直拒记,这一趟浏览的新位置全丢。 */
+       留着它 noteListAnchor 会一直拒记,这一趟浏览的新位置全丢。
+       但只在**列表页上**清:在正文页里滑两下不代表回来时不想回到原位(原来一律清,那一趟的位置就丢了)。
+       切页签的看管同样让位;撑高层不动,等文档够高由 padCheck 收(此刻撤了反而夹位置)。 */
     document.addEventListener('touchstart', function () {
-      anchorRun++; anchorActive = false; anchorFrozen = null;
+      if (anchorActive || isListRoute(location.pathname)) { anchorRun++; anchorActive = false; anchorFrozen = null; }
+      tabHoldStop();
+      padCheck();
     }, {passive: true, capture: true});
+    /* 切换栏吸顶时点页签:见上面"吸顶的切换栏上点页签"那一段(① capture ② 冒泡 ③ rAF)。 */
+    document.addEventListener('click', function (e) {
+      var t = e.target;
+      var li = t && t.closest && t.closest('.m-top-nav ul.nav-item li');
+      if (!li || !pinnedBar()) return;             // 栏没吸顶:站点"回页顶、换内容"本来就是对的
+      var y = barPinY();
+      if (y === null) return;
+      /* 列表要整列换掉:旧锚点作废,返回复位别来掺和 */
+      anchorRun++; anchorActive = false; anchorFrozen = null; listAnchor = null;
+      padForce(y);                                  // ① 赶在站点清空列表之前把文档垫高
+      docPad.need = y + window.innerHeight;
+      tabHoldPend = y;
+      requestAnimationFrame(function () { tabHoldStart(tabHoldPend); });   // 兜底:冒泡那一路被拦时也能起
+    }, true);
+    window.addEventListener('click', function () {
+      tabHoldStart(tabHoldPend);                    // ② 同一个点击任务里拨回吸顶位
+    });
     new MutationObserver(function () {
       /* 快路径:宽屏下信息流容器一出现(或被整换)就立刻挂专守,
          不等 schedule 的 250ms 节流;挂上时 layoutMasonry 同步排首批。
