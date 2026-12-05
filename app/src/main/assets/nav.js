@@ -3311,6 +3311,61 @@
     if (v && !v.loading && !v.failed) { try { v.next(); } catch (e) { /* ignore */ } }
   }
 
+  /* ===== 返回列表:别让站点的"首屏加载"把刚还原的那一列换掉 =====
+     站点列表组件(Page)每次重建,卡片容器上那条 v-inf-scroll 指令都会在 bind 钩子里无条件调一次
+     vm.next()(app 包:`t.getAttribute("first-check") || o.vm[o.epr].call()`)。那一刻组件刚建、
+     data 还是初始值(info.page 为空),发出去的是"第一页"请求;紧接着 mounted 把缓存的那一列
+     (站点自带 2 分钟 / 5 条的 LRU)瞬间还原;约 0.5~1s 后请求回来,按 page 为空走替换分支
+     `t.cards = i.cards` —— 整列被新拉回来的第一页换掉。卡的 key 是 curPageId + itemid + 序号,
+     热搜结果顺序一变 key 就全变,DOM 整列重建:头像重新解码,看着就是"停半秒闪一下";
+     原来在第二页以后、或这会儿掉出第一页的那条微博,就此从列表里消失
+     (2026-12-05 1.0.10-alpha.1 验证版用户报的两条)。
+     处理:从列表**点出去**再回到**同一个列表**这一趟,把这一下首屏加载押后一拍 ——
+     mounted 之后 cards 里有东西(缓存还原了)就不重拉,列表原样留着;没缓存(过期 / 被挤掉)
+     照常加载,与站点原行为一致。
+     - 只认"该实例的第一次 next()":换页签走的 next() 在同一个实例上,不受影响;
+     - 只认点出去的(routeChanged 里按 pushState 时间戳分辨):按返回键离开列表后再从入口
+       点进来是全新进入,该照常重拉;
+     - 包在构造器的 methods 上:返回后列表组件是**新建**的实例,这是唯一赶在它绑定方法之前
+       能插手的位置。实测按返回键之后:t=65 created、t=66 指令 bind 里调 next()、t=74 mounted
+       还原缓存,而 nav.js 自己的 popstate 监听 t=169 才轮到(路由器的监听一返回,微任务检查点里
+       就把组件重建好了)—— 所以"这是一趟返回"也得在离开列表那一刻就记下。 */
+  var pageNextPatched = false, pageHold = '';
+  var lastPushAt = 0;
+  try {
+    var rawPush = history.pushState;
+    history.pushState = function () { lastPushAt = Date.now(); return rawPush.apply(this, arguments); };
+  } catch (e) { /* ignore */ }
+  function patchPageNext() {
+    if (pageNextPatched || !isListRoute(location.pathname)) return;
+    var v = pageVm();
+    var m = v && v.constructor && v.constructor.options && v.constructor.options.methods;
+    if (!m || typeof m.next !== 'function') return;
+    pageNextPatched = true;
+    if (m.next.__bwHold) return;
+    var orig = m.next;
+    var wrapped = function () {
+      var vm = this;
+      if (!vm.__bwNextSeen) {
+        vm.__bwNextSeen = true;                      // 这个实例的第一次 next():就是指令 bind 里的首屏加载
+        if (pageHold && pageHold === listKey()) {
+          pageHold = '';
+          vm.__bwHeld = true;                       // restoreListAnchor 的 wait() 认它:这一列不会再被换
+          setTimeout(function () {
+            /* bind 与 mounted 在同一轮任务里,走到这里缓存还原已经发生 */
+            if (isListRoute(location.pathname) && vm.cards && vm.cards.length) return;
+            vm.__bwHeld = false;
+            orig.apply(vm, arguments);
+          }, 0);
+          return;
+        }
+      }
+      return orig.apply(vm, arguments);
+    };
+    wrapped.__bwHold = true;
+    m.next = wrapped;
+  }
+
   /* 分组栏的吸顶判定跟着对齐后的位置走:站点那条挂在节流(100ms)的 scroll 监听上,
      返回后头一两帧栏还按"刚挂载、未吸顶"画着,要等它自己醒。这里替它判一次(与它自己的
      scroll() 等价,幂等),Dom 更新在微任务里、赶在本帧渲染之前。找不到组件就算了。 */
@@ -3335,13 +3390,16 @@
     /* "这一页挂上了没有":路由先变、DOM 后换。popstate 那一刻文档里还是上一页,那一拍量到的任何卡
        都不是锚点。判据用列表组件(Page)自己那一列:它的 cards 被换成别的数组(重建 / 还原缓存 /
        清空)才算换过页 —— 同路径只换查询串时站点**复用**同一个组件、同一批 DOM 节点,
-       按"节点还在不在"判会永远等下去。正文页的壳(.lite-page-wrap)没拆之前也不动手。 */
+       按"节点还在不在"判会永远等下去。正文页的壳(.lite-page-wrap)没拆之前也不动手。
+       例外:返回这一趟首屏加载被押下时(见 patchPageNext),缓存那一列就是最终的样子,
+       不会再来一次换列 —— 等它挂稳(mounted 之后)就动手,不然要干等到 6s 上限。 */
     var vm0 = pageVm(), oldCards = vm0 && vm0.cards;
     var wait = function () {
       if (document.querySelector('.lite-page-wrap')) return true;
       var vm = pageVm();
       if (!vm) return !oldCards;                      // 上一页本来就没有这一列(正文页):等列表组件挂上
-      return vm === vm0 && vm.cards === oldCards;     // 还是离开前那一列,没换过
+      if (vm !== vm0 || vm.cards !== oldCards) return false;   // 换过页 / 换过列
+      return !(vm.__bwHeld && vm._isMounted && vm.cards && vm.cards.length);
     };
     var stop = function (keepPad) {
       if (run !== anchorRun) return;                 // 被新一轮/用户接手顶掉了:他们自己收尾
@@ -3477,8 +3535,9 @@
       allowComposeThumbnails();
       syncGalleryOverlay();
       syncMsgBadge();
-      noteListAnchor();
-      padCheck();          /* 撑高层只等到真内容够高为止(见"文档撑高层"那段) */
+    noteListAnchor();
+    patchPageNext();      /* 趁人在列表页上,把 next() 的钩子挂到列表组件的构造器上(见"返回列表"那段) */
+    padCheck();          /* 撑高层只等到真内容够高为止(见"文档撑高层"那段) */
       clampNineGrid();
       /* 悬浮导航与发博按钮只在四个主 tab 出现,其余一律收掉:
          正文页 / 私信会话(那条输入框在常规流里,胶囊压上去实测重叠 388x39) / 撰写 /
@@ -3596,6 +3655,10 @@
     } else if (isListRoute(location.pathname) && !(anchorFrozen && anchorFrozen.key === kNow)) {
       anchorFrozen = null;
     }
+    /* 从列表点出去(前进导航):回到同一个列表那一趟,别让站点的首屏加载把缓存那一列换掉
+       (见 patchPageNext)。按 pushState 的时间戳认"点出去的":按返回键离开列表时路由器不走
+       pushState,之后再从入口点进来是全新进入,照常重拉。 */
+    if (isListRoute(pathOf(prev)) && kPrev !== kNow && Date.now() - lastPushAt < 3000) pageHold = kPrev;
     /* 换的是路径而不是查询串:上一页留下的撑高层与"切页签看管"作废
        (换页签 / 列表之间互跳只改查询串,那一层还要留着接住空窗期) */
     if (location.pathname !== pathOf(prev)) { padClear(); tabHoldStop(); }
