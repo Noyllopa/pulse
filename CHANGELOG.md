@@ -10,7 +10,7 @@
 
 下面每条只写用户能感知的变化和它的代价，实现过程与实测数据另有记录。
 
-## [Unreleased]
+## [1.0.10-alpha.1] — 2026-12-05
 
 ### Changed
 
@@ -27,8 +27,9 @@
 - 分组栏置顶时点另一个分组，页面不再弹回最顶上，搜索栏和返回按钮也不再冒出来；分组原地
   切换，新内容从分组栏下面开始。代价：切到只有一两条结果的分组时，分组栏下面会留一段
   空白，用来托住当前位置。
-- 在热搜结果页点进一条微博再返回，页面回到离开时的位置，不再上下跳动。期间列表有更新的
-  话，原来正看着的那条微博仍停在屏幕上原来的位置。
+- 在热搜结果页点进一条微博再返回，页面回到离开时的位置，不再上下跳动；列表原样保留——
+  原来返回约半秒后整列会被换成新拉的第一页，头像闪一下，排在后面几页的那条微博也会跟着
+  消失。代价：返回后列表不会自动刷新，想看最新结果下拉刷新或重新进入。
 
 ## [1.0.9-alpha.4] — 2026-11-08
 
@@ -574,7 +575,7 @@
 - 深色顶栏切换瞬间的闪烁：已按"预热 `backdrop-filter`"改动，但缺少可复现证据，未验证。
 - 注入规则依赖站点类名，微博改版会导致部分页面样式回退。
 
-[Unreleased]: https://github.com/Noyllopa/pulse/compare/v1.0.9-alpha.4...HEAD
+[Unreleased]: https://github.com/Noyllopa/pulse/compare/v1.0.10-alpha.1...HEAD
 [1.0.4-alpha.1]: https://github.com/Noyllopa/pulse/compare/v1.0.3-alpha.4...v1.0.4-alpha.1
 [1.0.3-alpha.4]: https://github.com/Noyllopa/pulse/compare/v1.0.3-alpha.3...v1.0.3-alpha.4
 [1.0.3-alpha.3]: https://github.com/Noyllopa/pulse/compare/v1.0.3-alpha.2...v1.0.3-alpha.3
