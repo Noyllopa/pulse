@@ -88,7 +88,7 @@
     return h ? h + ':' + pad(m % 60) + ':' + pad(s) : m + ':' + pad(s);
   }
 
-  function showHud(host, target, dur) {
+  function showHud(host, target, dur, hold) {
     var el = ensureHud(), r = host.getBoundingClientRect();
     el.style.left = Math.round(r.left + r.width / 2) + 'px';
     el.style.top = Math.round(r.top + r.height / 2) + 'px';
@@ -96,8 +96,167 @@
     el.querySelector('.bar i').style.width = (dur > 0 ? Math.min(100, target / dur * 100) : 0) + '%';
     el.classList.add('on');
     clearTimeout(hudTimer);
-    hudTimer = setTimeout(function () { el.classList.remove('on'); }, 700);
+    /* hold=true 用于按住拖动期间：保持显示，松手后由调用方重新计时隐藏 */
+    if (!hold) hudTimer = setTimeout(function () { el.classList.remove('on'); }, 700);
   }
+
+  /* ---- 按在进度条上的拖动 ----
+     站点播放器的 video.js 在拖动时只在 seek 完成后刷新进度条和当前时间文本，
+     拖动过程中两者会停在上一个位置；看图器自建的控件条只在进度控件自身监听移动，
+     手指移出控件后收不到后续事件，拖动时也没有时间提示。
+     这里统一在 document 捕获阶段接管两种进度条上的拖动：按手指横坐标直接换算时间，
+     立即更新进度条、当前时间文本和居中提示框，松手后保留短暂时间显示落点。
+     纵向滑动与视频画面上的横滑快进仍由原来的逻辑处理。 */
+  var pdrag = null, pdragSeq = 0, swallowClickUntil = 0;
+
+  function progressContext(target) {
+    if (!target || !target.closest) return null;
+    var pc = target.closest('.vjs-progress-control');
+    if (!pc) return null;
+    var root = pc.closest('.mwb-layer, .pswp');
+    if (!root) return null;
+    var rr = root.getBoundingClientRect();
+    if (rr.width < 40 || rr.height < 40) return null;
+    var pr = pc.getBoundingClientRect();
+    if (pr.width < 40 || pr.height < 1) return null;
+    var gallery = !!pc.closest('.pswp');
+    var video = gallery ? galVideo(root) : root.querySelector('video');
+    if (!video || !canSeek(video, gallery)) return null;
+    var holder = pc.querySelector('.vjs-progress-holder') || pc;
+    if (holder.getBoundingClientRect().width < 20) return null;
+    return {pc: pc, holder: holder, root: root, video: video};
+  }
+
+  /* 站点的当前时间节点由 video.js 在原有文本节点上改写；直接替换 textContent 会让它后续更新时
+     不断追加新的文本节点，这里只改已有文本节点的内容，保持节点结构不变。 */
+  function setTimeText(el, text) {
+    if (!el) return;
+    var node = el.firstChild;
+    if (node && node.nodeType === 3) {
+      if (node.nodeValue !== text) node.nodeValue = text;
+    } else {
+      el.textContent = text;
+    }
+  }
+
+  function paintProgressDrag(d) {
+    var dur = d.video.duration;
+    if (!(dur > 0) || !isFinite(dur)) return;
+    var pct = Math.max(0, Math.min(100, d.target / dur * 100));
+    var pl = d.holder.querySelector('.vjs-play-progress');
+    if (pl) pl.style.width = pct.toFixed(2) + '%';
+    d.holder.setAttribute('aria-valuenow', pct.toFixed(2));
+    d.holder.setAttribute('aria-valuetext', fmt(d.target) + '/' + fmt(dur));
+    var box = d.pc.closest('.video-js') || d.root;
+    var ct = box.querySelector('.vjs-current-time-display');
+    setTimeText(ct, fmt(d.target));
+    var pv = d.pc.closest('.video-js');
+    if (pv && pv.classList.contains('vjs-user-inactive')) {
+      pv.classList.remove('vjs-user-inactive');
+      pv.classList.add('vjs-user-active');
+    }
+  }
+
+  function applyDragTarget(d, clientX) {
+    var dur = d.video.duration;
+    if (!(dur > 0) || !isFinite(dur)) return;
+    var r = d.holder.getBoundingClientRect();
+    var ratio = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+    d.target = Math.max(0, Math.min(Math.max(0, dur - 0.05), ratio * dur));
+    try { d.video.currentTime = d.target; } catch (e) { /* ignore */ }
+    paintProgressDrag(d);
+    showHud(d.root, d.target, dur, true);
+    d.shown = d.target;
+  }
+
+  function onDragMove(e) {
+    if (!pdrag) return;
+    if (e.pointerId != null && pdrag.pointerId != null && e.pointerId !== pdrag.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    applyDragTarget(pdrag, e.clientX);
+  }
+
+  function finishProgressDrag(e, canceled) {
+    if (!pdrag) return;
+    if (e && e.pointerId != null && pdrag.pointerId != null && e.pointerId !== pdrag.pointerId) return;
+    var d = pdrag;
+    pdrag = null;
+    if (d.raf) {
+      try { (window.cancelAnimationFrame || clearTimeout)(d.raf); } catch (err) { /* ignore */ }
+      d.raf = 0;
+    }
+    try { window.removeEventListener('pointermove', onDragMove, true); } catch (err) { /* ignore */ }
+    try { window.removeEventListener('pointerup', onDragEnd, true); } catch (err) { /* ignore */ }
+    try { window.removeEventListener('pointercancel', onDragCancel, true); } catch (err) { /* ignore */ }
+    try {
+      if (d.pc.releasePointerCapture && d.pointerId != null) d.pc.releasePointerCapture(d.pointerId);
+    } catch (err) { /* ignore */ }
+    if (d.target != null) {
+      try { d.video.currentTime = d.target; } catch (err) { /* ignore */ }
+      paintProgressDrag(d);
+    }
+    clearTimeout(hudTimer);
+    hudTimer = setTimeout(function () { if (hud) hud.classList.remove('on'); }, canceled ? 200 : 650);
+    swallowClickUntil = Date.now() + 400;
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    }
+  }
+
+  function onDragEnd(e) { finishProgressDrag(e, false); }
+  function onDragCancel(e) { finishProgressDrag(e, true); }
+
+  document.addEventListener('pointerdown', function (e) {
+    if (pdrag) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    var d = progressContext(e.target);
+    if (!d) return;
+    var dur = d.video.duration;
+    if (!(dur > 0) || !isFinite(dur)) return;
+    d.pointerId = e.pointerId;
+    d.target = d.video.currentTime || 0;
+    d.gen = ++pdragSeq;
+    d.shown = -1;
+    pdrag = d;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    try {
+      if (d.pc.setPointerCapture && e.pointerId != null) d.pc.setPointerCapture(e.pointerId);
+    } catch (err) { /* ignore */ }
+    try {
+      window.addEventListener('pointermove', onDragMove, {capture: true, passive: false});
+      window.addEventListener('pointerup', onDragEnd, true);
+      window.addEventListener('pointercancel', onDragCancel, true);
+    } catch (err) { /* ignore */ }
+    applyDragTarget(d, e.clientX);
+    /* 拖动期间站点自身的 timeupdate 仍会刷新进度条和时间文本，这里逐帧重写为手指位置，
+       避免短暂跳回旧的播放位置；同时保持控件条处于展开状态。 */
+    var raf = window.requestAnimationFrame || function (fn) { return setTimeout(fn, 16); };
+    var loop = function () {
+      if (!pdrag || pdrag.gen !== d.gen) return;
+      paintProgressDrag(d);
+      if (hud && !hud.classList.contains('on')) hud.classList.add('on');
+      d.raf = raf(loop);
+    };
+    d.raf = raf(loop);
+  }, {capture: true, passive: false});
+
+  /* 拖动结束后的兼容点击不再交给站点进度条处理，避免按松手位置再跳一次 */
+  document.addEventListener('click', function (e) {
+    if (Date.now() > swallowClickUntil) return;
+    var t = e.target;
+    if (t && t.closest && t.closest('.vjs-progress-control')) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      swallowClickUntil = 0;
+    }
+  }, true);
 
   /* ---- 点开播放时默认切换到最高画质：调用站点播放器接口，不模拟点击 ----
      站点默认选择“标清”（实测点开一条 720p 视频，正在播放的是 853×480 那一路）。
@@ -420,9 +579,6 @@
   function watchGalleryGlobals() {
     if (watchGalleryGlobals.bound) return;
     watchGalleryGlobals.bound = true;
-    window.addEventListener('pointerup', function (e) {
-      if (galCur && galCur.bar && galCur.bar.__endDrag) galCur.bar.__endDrag(e);
-    }, true);
     document.addEventListener('fullscreenchange', function () {
       if (galCur && galCur.bar && galCur.bar.__fsSync) galCur.bar.__fsSync();
     });
@@ -578,35 +734,7 @@
         paint();
       }
     });
-    /* 拖动进度：按下/拖动都按 holder 的矩形换算时间，期间不触发站点翻页 */
-    var hold = bar.querySelector('.vjs-progress-holder');
-    var seekTo = function (clientX) {
-      var x = v(); if (!x || !isFinite(x.duration)) return;
-      var r = hold.getBoundingClientRect();
-      var f = (clientX - r.left) / Math.max(1, r.width);
-      x.currentTime = Math.max(0, Math.min(x.duration - 0.05, f * x.duration));
-      paint();
-    };
-    var dragging = false;
-    bar.querySelector('.vjs-progress-control').addEventListener('pointerdown', function (e) {
-      dragging = true; seekTo(e.clientX);
-      e.preventDefault(); e.stopPropagation();
-    });
-    bar.querySelector('.vjs-progress-control').addEventListener('pointermove', function (e) {
-      if (!dragging) return;
-      seekTo(e.clientX);
-      e.preventDefault(); e.stopPropagation();
-    });
-    var endDrag = function (e) {
-      if (!dragging) return;
-      dragging = false;
-      if (e) e.stopPropagation();
-    };
-    bar.querySelector('.vjs-progress-control').addEventListener('pointerup', endDrag);
-    bar.querySelector('.vjs-progress-control').addEventListener('pointercancel', endDrag);
-    /* 这两条全局监听由 watchGalleryGlobals 只注册一次，target 统一转发给当前条，
-       旧写法在每个新条上各挂一对，图库重建后旧闭包与旧控件一直留在 window 上。 */
-    bar.__endDrag = endDrag;
+    /* 进度条拖动统一由文首的全局 pointer 捕获处理（跟手更新进度、时间文本与提示框） */
     /* 收起倍速菜单：按下位置在控件条之外时收起 */
     p.addEventListener('pointerdown', function (e) {
       var el = bar.__speedEl;
