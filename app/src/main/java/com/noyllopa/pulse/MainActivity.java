@@ -834,6 +834,31 @@ public class MainActivity extends AppCompatActivity {
                     }
                 }
                 syncRefreshGesture();
+                if (isHomeUrl(url)) repaintHomeView();
+            }
+
+            /**
+             * 从正文页返回首页后补几次视图重绘。网页切换路由是同一文档内的 DOM 替换，
+             * WebView 有时会保留上一页画面的一部分，直到下一次触摸滚动才重新绘制；
+             * 这里只触发重绘，不改网页状态和滚动位置。
+             */
+            private void repaintHomeView() {
+                if (webView == null) return;
+                webView.post(webView::invalidate);
+                webView.postDelayed(() -> {
+                    if (!isFinishing() && !isDestroyed()) webView.invalidate();
+                }, 120);
+                webView.postDelayed(() -> {
+                    if (!isFinishing() && !isDestroyed()) webView.invalidate();
+                }, 420);
+            }
+
+            private boolean isHomeUrl(String url) {
+                if (url == null) return false;
+                Uri uri = Uri.parse(url);
+                if (!"m.weibo.cn".equals(uri.getHost())) return false;
+                String path = uri.getPath();
+                return path == null || path.isEmpty() || "/".equals(path) || "/beta".equals(path);
             }
 
             /**

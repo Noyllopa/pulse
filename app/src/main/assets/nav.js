@@ -3842,6 +3842,198 @@
     return true;
   }
 
+  /* ===== 首页返回后的显示检查 =====
+     站点首页只渲染滚动位置附近的一段卡片，窗口位置由站点自己的滚动事件维护（300ms 一次）。
+     从正文返回首页时，站点会还原离开前保存的窗口和滚动位置；如果两者对不上（保存时窗口还在
+     旧位置，或者浏览器把滚动位置还原成了另一个值），视口会落在 padding 撑出的空白区，
+     要等用户再次滑动触发站点滚动处理才会补回卡片。
+     这里在回到首页后检查视口内是否能命中卡片；不能命中就调用站点自己的滚动处理按当前
+     滚动位置补回，仍无效时按站点记录的数据重建一次窗口，最后才用站点自己的首屏请求恢复。 */
+  var homeGuardGen = 0, homeGuardTimers = [];
+
+  function isHomePath() {
+    return location.pathname === '/' || location.pathname === '/beta';
+  }
+
+  function homeGuardCancel() {
+    homeGuardGen++;
+    for (var hgi = 0; hgi < homeGuardTimers.length; hgi++) clearTimeout(homeGuardTimers[hgi]);
+    homeGuardTimers = [];
+  }
+
+  /** 视口内是否有能响应点击的卡片（不仅看矩形相交，还做命中测试排除不可见节点） */
+  function homeCardVisible() {
+    var cards = document.querySelectorAll('#app .wb-item-wrap');
+    var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    var vw = window.innerWidth || 360;
+    if (!vh || !cards.length) return false;
+    for (var i = 0; i < cards.length; i++) {
+      var el = cards[i], r = el.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4 || r.bottom <= 2 || r.top >= vh - 2) continue;
+      var top = Math.max(2, r.top), bottom = Math.min(vh - 2, r.bottom);
+      if (bottom - top < 4) continue;
+      var x = Math.round(Math.min(vw - 6, Math.max(6, (r.left + r.right) / 2)));
+      var pad = Math.min(16, (bottom - top) / 4);
+      var ys = [top + pad, (top + bottom) / 2, bottom - pad];
+      for (var j = 0; j < ys.length; j++) {
+        var hit = document.elementFromPoint(x, ys[j]);
+        if (hit && (hit === el || el.contains(hit) ||
+            (hit.closest && hit.closest('.wb-item-wrap') === el))) return true;
+      }
+    }
+    return false;
+  }
+
+  /** 找首页信息流组件：优先用容器上的 $refs.cont 定位，容器还没挂上时再沿组件树查找 */
+  function findHomeFeedVm() {
+    try {
+      var root = document.getElementById('app');
+      if (!root) return null;
+      var queue = [root], seen = [];
+      while (queue.length) {
+        var el = queue.shift();
+        if (!el || seen.indexOf(el) >= 0) continue;
+        seen.push(el);
+        var v = el.__vue__;
+        while (v) {
+          if (v.$data && v.$data.list_all && typeof v.scrolling === 'function') return v;
+          v = v.$parent;
+        }
+        for (var i = 0; i < el.children.length; i++) queue.push(el.children[i]);
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  /** 滚动 1px 后立即还原：触发浏览器的滚动重绘和站点的滚动处理，不改变最终位置 */
+  function nudgeHomeScroll() {
+    try {
+      var doc = document.scrollingElement || document.body;
+      if (!doc) return;
+      var y = window.pageYOffset || doc.scrollTop || 0;
+      var max = Math.max(0, doc.scrollHeight - (window.innerHeight || 0));
+      var dir = y < max ? 1 : (y > 0 ? -1 : 0);
+      if (!dir) return;
+      var raf = window.requestAnimationFrame || function (fn) { return setTimeout(fn, 16); };
+      window.scrollTo(0, y + dir);
+      raf(function () {
+        if (!isHomePath()) return;
+        try { window.scrollTo(0, y); } catch (e) { /* ignore */ }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  /** 调用站点自身的滚动处理；strong 时额外重置滚动锁并做一次滚动往返 */
+  function kickHomeFeed(vm, strong) {
+    try {
+      if (!vm) {
+        if (strong) nudgeHomeScroll();
+        return;
+      }
+      if (typeof vm.scrolling === 'function') {
+        if (window.onscroll !== vm.scrolling) window.onscroll = vm.scrolling;
+        vm.is_scrolling = false;
+        vm.scrolling();
+      }
+      if (strong) {
+        var cont = vm.$refs && vm.$refs.cont;
+        if ((!cont || !cont.children.length) && typeof vm.$forceUpdate === 'function') {
+          vm.$forceUpdate();
+        }
+        nudgeHomeScroll();
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  /** 按站点保存的 list_all 与每条卡片的 hei，重建覆盖当前滚动位置的渲染窗口（仅手机单列使用） */
+  function rebuildHomeWindow(vm) {
+    if (WIDE.matches) return false;
+    try {
+      var all = vm.list_all;
+      if (!all || !all.length) return false;
+      var doc = document.scrollingElement || document.body;
+      var y = window.pageYOffset || doc.scrollTop || 0;
+      var vh = window.innerHeight || 600;
+      var fs = vm.first_scroll;
+      var lead = (fs && fs > 0) ? fs : Math.round(vh * 2);
+      var total = 0, i, h;
+      for (i = 0; i < all.length; i++) total += Math.max(0, (all[i] && all[i].hei) || 0);
+      if (total <= 0) return false;
+      var from = Math.max(0, y - lead);
+      var to = Math.min(total, y + vh + lead);
+      var acc = 0, start = -1, pt = 0, end = all.length;
+      for (i = 0; i < all.length; i++) {
+        h = Math.max(1, (all[i] && all[i].hei) || 1);
+        if (start < 0 && acc + h > from) { start = i; pt = acc; }
+        acc += h;
+        if (acc >= to) { end = i + 1; break; }
+      }
+      if (start < 0) { start = Math.max(0, all.length - 1); pt = Math.max(0, total - 1); }
+      if (end <= start) end = Math.min(all.length, start + 1);
+      var maxCount = Math.max(24, ((vm.count | 0) || 20) + 6);
+      if (end - start > maxCount) end = start + maxCount;
+      var curH = 0;
+      for (i = start; i < end; i++) curH += Math.max(1, (all[i] && all[i].hei) || 1);
+      var cur = all.slice(start, end);
+      if (!cur.length) return false;
+      vm.padding_top = Math.round(pt);
+      vm.padding_bottom = Math.round(Math.max(0, total - pt - curH));
+      vm.list_cur = cur;
+      vm.since = cur[0].feed_id;
+      vm.max = cur[cur.length - 1].feed_id;
+      vm.last_scrolltop = Math.round(pt);
+      vm.is_scrolling = false;
+      vm.is_loading = false;
+      if (typeof vm.$forceUpdate === 'function') vm.$forceUpdate();
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function homeGuardStage(gen, stage) {
+    if (gen !== homeGuardGen || !isHomePath()) return;
+    /* 正文页 DOM 还没换掉时留给后续检查点 */
+    if (document.querySelector('.lite-page-wrap') || document.querySelector('#app .lite-page-top')) return;
+    var main = document.querySelector('#app .main-wrap');
+    if (!main) return;
+    if (homeCardVisible()) return;
+    var wrap = main.querySelector('.pannelwrap');
+    var vm = wrap ? findFeedVm(wrap) : null;
+    if (!vm) vm = findHomeFeedVm();
+    var hasDom = !!(wrap && wrap.children.length);
+    var hasCur = !!(vm && vm.list_cur && vm.list_cur.length);
+    /* 列表还没有任何已渲染内容（首屏加载或骨架屏）时不处理 */
+    if (!hasDom && !hasCur) return;
+    if (stage === 0) { kickHomeFeed(vm, false); return; }
+    if (stage <= 2) { kickHomeFeed(vm, true); return; }
+    if (stage === 3) {
+      if (!(vm && rebuildHomeWindow(vm))) kickHomeFeed(vm, true);
+      return;
+    }
+    if (stage === 4) { kickHomeFeed(vm, true); return; }
+    /* 多轮恢复后仍无可见卡片：用站点自己的首屏请求重新取一页，避免停在空白页 */
+    if (vm && !vm.is_request && !vm.is_refresh && typeof vm.pull_refresh === 'function' &&
+        !homeCardVisible()) {
+      vm.pull_refresh();
+    } else if (!vm) {
+      schedule();
+    }
+  }
+
+  function armHomeGuard() {
+    if (!isHomePath()) return;
+    homeGuardCancel();
+    var gen = homeGuardGen;
+    var delays = [110, 430, 860, 1350, 1900, 2500];
+    for (var i = 0; i < delays.length; i++) {
+      (function (stage, delay) {
+        homeGuardTimers.push(setTimeout(function () {
+          if (gen !== homeGuardGen) return;
+          try { homeGuardStage(gen, stage); } catch (e) { /* ignore */ }
+        }, delay));
+      })(i, delays[i]);
+    }
+  }
+
   schedule();
   try {
     window.addEventListener('scroll', refresh, {passive: true});
@@ -3849,6 +4041,7 @@
       /* 历史里退/进了一格:上一格是什么不再能由 pushState 那层的记录保证,保守清掉 */
       homeInBack = false;
       structDirty = true;
+      homeGuardCancel();
       /* 浏览器/系统返回不一定伴随 DOM 变异,路由变化也立刻同步一次 */
       syncRouteClasses();
       /* 原生的返回操作可能早于开关状态上报（浮层已经打开、原生仍判断为“未打开”），于是这次返回
@@ -3864,8 +4057,44 @@
         build();
         refresh();
         restoreListAnchor();
+        if (isHomePath()) armHomeGuard();
       }
     }, {passive: true});
+    /* 用户开始触摸说明已经在自行滚动，停止后台检查，不与其抢滚动位置 */
+    document.addEventListener('touchstart', function () {
+      if (homeGuardTimers.length) homeGuardCancel();
+    }, {capture: true, passive: true});
+    /* 整页返回（包括从缓存恢复的页面）：站点在离开时清掉了 window.onscroll，
+       缓存恢复不会重新执行它的 mounted，这里补回滚动处理并检查一次显示 */
+    window.addEventListener('pageshow', function (e) {
+      if (!e || !e.persisted || !isHomePath()) return;
+      try {
+        var wrap = document.querySelector('#app .main-wrap .pannelwrap');
+        var vm = wrap ? findFeedVm(wrap) : findHomeFeedVm();
+        if (vm) {
+          if (window.onscroll !== vm.scrolling) window.onscroll = vm.scrolling;
+          vm.is_scrolling = false;
+          vm.is_loading = false;
+          vm.is_request = false;
+        }
+      } catch (e2) { /* ignore */ }
+      armHomeGuard();
+    });
+    /* 整页返回时文档重新加载，站点要到 mounted 里才还原列表；等页面加载完成后再检查 */
+    try {
+      var navEntry = (window.performance && window.performance.getEntriesByType)
+        ? window.performance.getEntriesByType('navigation')[0] : null;
+      var navType = navEntry ? navEntry.type
+        : (window.performance && window.performance.navigation ? window.performance.navigation.type : 0);
+      if ((navType === 'back_forward' || navType === 2) && isHomePath()) {
+        armHomeGuard();
+        if (document.readyState !== 'complete') {
+          window.addEventListener('load', function () {
+            if (isHomePath()) armHomeGuard();
+          });
+        }
+      }
+    } catch (e) { /* ignore */ }
     /* 用户点击站点自身的 X 关闭图片时也放行收尾层的点击：否则紧接着点击下一张会被
        正在淡出的 .pswp 拦截（实测收尾约 400ms）。只在打开完成状态下执行，
        开启动画期间的点击不处理。 */
@@ -3949,6 +4178,7 @@
       if (routeChanged()) {
         if (timer) { clearTimeout(timer); timer = null; }
         try { build(); refresh(); restoreListAnchor(); } catch (e) { /* ignore */ }
+        if (isHomePath()) armHomeGuard(); else homeGuardCancel();
       }
       schedule();
     }).observe(document.documentElement, {
