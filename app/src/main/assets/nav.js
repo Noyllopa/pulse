@@ -744,6 +744,7 @@
   }
 
   var lastHomeTap = 0;
+  var homeTapClicked = false;
 
   /* 未登录点"我的"要去登录页。不能自己 location.href 到 passport:实测带着访客 SUB
      过去会被直接 302 回 m.weibo.cn/（登录界面无法停留），必须走原生那条先清 Cookie
@@ -757,7 +758,7 @@
   }
 
   /* 刷新反馈：让首页图标与环形进度条依次播放动画（动画定义在 theme.js 的 .bw-refreshing 一组）。
-     只在这一支调用 —— 回顶那一支有滚动当反馈,不该再动。
+     双击首页按钮时调用，无论当前在页面顶端还是滚动到中间，都先播放动画。
      重触发必须“移除类 → 强制回流 → 添加类”：只添加类名时浏览器认为动画已经在执行，
      连续两次刷新只有第一次会播放。void offsetWidth 同步使移除类生效。 */
   function cueRefresh() {
@@ -821,37 +822,51 @@
                       到顶时只剩 padding-top 366px(滚得越深剩得越多,可至一整屏),
                       卡片没补回来 → 就是"回到顶部间距不对 / 一整屏背景色"。
            顺带把"要连点两下"改成点一下即回顶,和常见 App 点当前 tab 的行为一致。 */
-        if (y > 4 && btn) {
+        var now = Date.now();
+        /* 双击判定放在回顶分支之前：页面滚动到中间时，第一下已经通过站点控件回到顶部并
+           刷新列表，第二下仍要播放刷新动画，不再因为 y 已经变成 0 而只走一次空滚动。 */
+        if (now - lastHomeTap < 500) {
+          var alreadyClicked = homeTapClicked;
           lastHomeTap = 0;
+          homeTapClicked = false;
+          cueRefresh();
+          if (!alreadyClicked && btn) btn.click();
+          return;
+        }
+        lastHomeTap = now;
+        /* 回顶一律走站点自己的控件(.refresh-btn 被 theme.js 收掉了但仍可程序化点击),
+           不再自己 scrollTo(0)。实测对照:
+             点它  —— 从 y=54575 落到 y=0、padding-top 0、padding-bottom 0、
+                      20 张卡、文档高 5221,和刚进页面的样本完全一致;
+             自己滚 —— 一秒内跨 7 万 px,站点的窗口化列表一次只补插一页,追不上,
+                      到顶时只剩 padding-top 366px(滚得越深剩得越多,可至一整屏),
+                      卡片没补回来 → 就是"回到顶部间距不对 / 一整屏背景色"。
+           顺带把"要连点两下"改成点一下即回顶,和常见 App 点当前 tab 的行为一致。 */
+        if (y > 4 && btn) {
+          homeTapClicked = true;
           btn.click();
           return;
         }
-        var now = Date.now();
-        if (now - lastHomeTap < 500) {
-          lastHomeTap = 0;
-          if (btn) {                 /* 已在顶部:第二下 = 站点语义的"刷新信息流" */
-            cueRefresh();
-            btn.click();
-          }
-        } else {
-          lastHomeTap = now;
-          window.scrollTo({top: 0, behavior: 'smooth'});
-          /* 保底：没有 .refresh-btn 时才自行滚动，滚动结束后轻微移动 2 像素（分两帧执行，
-             合在一帧会被合并掉），触发站点重新执行回收/补插 */
-          setTimeout(function () {
-            try {
-              if ((window.pageYOffset || 0) > 4 || document.querySelector('.refresh-btn')) return;
-              window.scrollBy(0, 2);
-              setTimeout(function () { try { window.scrollBy(0, -2); } catch (e) { /* ignore */ } }, 60);
-            } catch (e) { /* ignore */ }
-          }, 700);
-        }
+        homeTapClicked = false;
+        window.scrollTo({top: 0, behavior: 'smooth'});
+        /* 保底：没有 .refresh-btn 时才自行滚动，滚动结束后轻微移动 2 像素（分两帧执行，
+           合在一帧会被合并掉），触发站点重新执行回收/补插 */
+        setTimeout(function () {
+          try {
+            if ((window.pageYOffset || 0) > 4 || document.querySelector('.refresh-btn')) return;
+            window.scrollBy(0, 2);
+            setTimeout(function () { try { window.scrollBy(0, -2); } catch (e) { /* ignore */ } }, 60);
+          } catch (e) { /* ignore */ }
+        }, 700);
         return;
       }
       lastHomeTap = 0;
+      homeTapClicked = false;
       goHomeInApp();
       return;
     }
+    lastHomeTap = 0;
+    homeTapClicked = false;
     var map = {search: '.nav-search', msg: '.lite-iconf-msg', me: '.lite-iconf-profile'};
     /* 已知未登录时不再代理站点那个入口（实测未登录时它没有渲染，代理到别处也没有作用） */
     if (k === 'me' && cfg && !cfg.uid) {
