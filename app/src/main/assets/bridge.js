@@ -1,15 +1,15 @@
 /**
- * 原生能力的上行通道。
+ * 向原生能力发起调用的统一入口。
  *
- * 页面脚本一律写 window.BwNative.xxx(...),由这里决定它怎么送到原生:
- *  - 新 WebView:原生用 addWebMessageListener 挂了一个带来源白名单的对象
- *    (window.BwBridge),这里把调用编成 JSON 数组 ["方法名", 参数…] 发过去。
- *    来源与"是不是主框架"由原生在收到每一条时判定。
- *  - 老 WebView(没有 WEB_MESSAGE_LISTENER):原生退回 addJavascriptInterface,
- *    window.BwNative 已经是真桥,这里什么都不做。
+ * 页面脚本统一调用 window.BwNative.xxx(...)，由这里转发给原生：
+ *  - 新 WebView：原生通过 addWebMessageListener 注册了带来源白名单的对象
+ *    （window.BwBridge），这里把调用编码为 JSON 数组 ["方法名", 参数…] 发送。
+ *    来源与是否为主框架由原生在每次收到消息时校验。
+ *  - 旧 WebView（不支持 WEB_MESSAGE_LISTENER）：原生退回 addJavascriptInterface，
+ *    window.BwNative 就是原生注入的接口对象，这里不做处理。
  *
- * 两样都没有(第三方页面上 BwBridge 不会被注入)时不造空壳:
- * 页面脚本本来就到处判 window.BwNative 是否存在,缺了就走它自己的降级分支。
+ * 两者都不存在时（第三方页面不会注入 BwBridge）不创建占位对象：
+ * 页面脚本会检查 window.BwNative 是否存在，缺失时使用自身的降级分支。
  */
 (function () {
   if (window.BwNative || !window.BwBridge) return;

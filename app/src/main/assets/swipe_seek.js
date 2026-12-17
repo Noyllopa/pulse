@@ -1,12 +1,12 @@
 /**
- * pulse 视频播放器上的两件事:滑动快进快退 + 点开播放时默认给最高画质。
+ * pulse 视频播放器上的两项功能：滑动快进快退，以及点开播放时默认切换到最高画质。
  *
- * 只用站点自己的东西:进度走 video.js 现成的 currentTime(进度条与时间文本由站点更新),
- * 画质调站点播放器自己的 `player.src()` 与它自带的 `qualityChange` 事件 —— 不模拟点击、
- * 不弹它的清晰度菜单,用户看不到换档过程。不另造控制层。
- * 纵向手势仍交给页面滚动,进度条上的拖动也仍归站点。
- * 全屏看图(.pswp)里只有真视频吃这手势,live 图与动图交给站点的翻页。
- * 顺带一件同宿主的事:按到播放器时把视频真实比例报给原生,全屏方向按它定。
+ * 只使用站点自身的接口：进度通过 video.js 现有的 currentTime 设置（进度条与时间文本由站点更新），
+ * 画质通过站点播放器自身的 `player.src()` 及其 `qualityChange` 事件切换，不模拟点击，
+ * 不弹出站点的清晰度菜单，用户看不到切换过程。不另外实现控制层。
+ * 纵向手势仍交给页面滚动，进度条上的拖动仍由站点处理。
+ * 全屏看图（.pswp）中只有真视频启用该手势，live 图与动图交给站点翻页。
+ * 同一宿主下还处理一件事：按到播放器时把视频真实宽高比报给原生，全屏方向按此确定。
  */
 (function () {
   if (!document.documentElement) return;
@@ -14,7 +14,7 @@
   window.__bwSeekReady = true;
 
   var FULL_SWIPE_SECONDS = 60;   // 拖满整个播放器宽度 = 60s
-  var START_THRESHOLD = 10;      // 超过这个横向位移才算拖动,避免吃掉点击
+  var START_THRESHOLD = 10;      // 超过这个横向位移才算拖动，避免拦截点击
 
   function secondsPerPx(host) {
     var w = host.getBoundingClientRect().width || 1;
@@ -34,33 +34,33 @@
     return host.querySelector('video') || host;
   }
 
-  /* 只接管"点开在播"的那层。信息流里的缩略图是 div.mwb-video.mwbv-play 挂在
-     div.card-video 下,与站点真正播放用的那颗 div.video-player.mwb-layer 里的
-     .video-js 是两个不同节点(实测)—— 在缩略图上横滑既不该跳进度,也不该把
-     本该属于卡片的横向手势吃掉(绑上还会顺带写 touch-action:pan-y)。
-     看图器 .pswp 里照旧按下面的时长规则决定让不让给翻页。 */
+  /* 只处理“点开后在播放”的那一层。信息流里的缩略图是 div.mwb-video.mwbv-play，挂在
+     div.card-video 下，与站点实际播放使用的 div.video-player.mwb-layer 里的
+     .video-js 是两个不同节点（实测）。在缩略图上横滑既不应切换进度，也不应拦截
+     本应属于卡片的横向手势（绑定后还会额外写入 touch-action:pan-y）。
+     看图器 .pswp 中仍按下文的时长规则决定是否让给翻页。 */
   function seekable(host) {
-    /* 看图器里我们自搭的那条控件容器也带 video-js 类(为了吃站点的样式),
-       别把它当播放器绑一遍 —— 它里面没有 video,绑上只会多一套手势与重试。 */
+    /* 看图器中自建的控件容器也带有 video-js 类（为了复用站点样式），
+       不要把它当作播放器重复绑定，它内部没有 video，绑定只会增加一套手势与重试。 */
     if (host.classList && host.classList.contains('bw-gbar')) return false;
     return !!(host.closest && host.closest('.mwb-layer, .pswp'));
   }
 
-  /* 站点的全屏看图(photoswipe)本身是个横向翻页的容器,而 live 图/动图在它里面
-     就是一张视频卡片(见 mvGallery 给 slide 塞的 html video)。那张卡片上横滑该翻页
-     还是该拖进度,按"这条片子值不值得拖"判:几秒的 live 图拖不动出意义,让给翻页;
-     几十秒以上的真视频仍然归拖进度。时长要到手势发生时才知道(元数据是异步到的),
-     拿不到时长时一律让给翻页 —— 宁可不拖,不能翻不动。 */
+  /* 站点的全屏看图（photoswipe）本身是横向翻页容器，而 live 图/动图在其中
+     渲染为一张视频卡片（见 mvGallery 给 slide 设置的内容）。该卡片上的横滑
+     是翻页还是拖动进度，按视频时长判断：几秒的 live 图拖动进度没有实际意义，交给翻页；
+     几十秒以上的真视频仍由手势拖动进度。时长要到手势发生时才能确定（元数据异步到达），
+     拿不到时长时一律交给翻页，避免出现无法翻页的情况。 */
   function inGallery(el) {
     return !!(el.closest && el.closest('.pswp'));
   }
 
-  /* ---- 拖动时的进度与目标时间示意(样式在 theme.js) ---- */
+  /* ---- 拖动时的进度与目标时间示意（样式在 theme.js） ---- */
   var hud = null, hudTimer = null;
 
-  /* 全屏时只有 :fullscreen 那棵子树会被渲染,挂在 <html> 上的节点根本不画
-     (实测:往 documentElement 塞一块红、往 fullscreenElement 塞一块绿,截屏里只有绿)。
-     所以示意的宿主要跟全屏元素走,否则"全屏后横滑看不见进度条"。 */
+  /* 全屏时只有 :fullscreen 子树会被渲染，挂载在 <html> 上的节点不会显示
+     （实测：往 documentElement 添加红色块、往 fullscreenElement 添加绿色块，截屏中只有绿色）。
+     因此示意元素需要挂载到全屏元素内部，否则全屏后横滑看不到进度条。 */
   function hudHost() {
     return document.fullscreenElement || document.webkitFullscreenElement ||
       document.documentElement;
@@ -99,18 +99,18 @@
     hudTimer = setTimeout(function () { el.classList.remove('on'); }, 700);
   }
 
-  /* ---- 点开播放时默认切到最高画质:走站点自己的播放器接口,不模拟点击 ----
-     站点默认给"标清"(实测点开一条 720p 的片子,在播的是 853×480 那一路)。
-     它的清晰度控件是 video.js 组件 `QualityButton`,菜单项是它的 MenuItem,
-     站点自己换档的那段代码是:
-        currentTime 存一下 → player.src({src,type:'video/mp4'}) → load() → play()
-        → currentTime(回去) → 给自己 addClass('vjs-selected')
-        → trigger('toggleMenu') → trigger('qualityChange', options)
-     其中 `toggleMenu` 会被 QualityButton.handleClick 接去翻 `.mwb-show-menu` ——
-     **清晰度菜单就此弹在屏幕上**,那就是用户看到的"点击过程"。
-     所以这里不 dispatch 任何 click,只按同样的顺序把换档那几步走一遍,
-     并且不发 toggleMenu:标签与选中态由站点自己的 `qualityChange` 监听(updateLabel)负责。
-     档位高低用站点自带的 `qualityList[].sign`(越大越高),不再靠文案去猜。 */
+  /* ---- 点开播放时默认切换到最高画质：调用站点播放器接口，不模拟点击 ----
+     站点默认选择“标清”（实测点开一条 720p 视频，正在播放的是 853×480 那一路）。
+     清晰度控件是 video.js 组件 `QualityButton`，菜单项是其 MenuItem，
+     站点自身切换档位的流程是：
+       保存 currentTime → player.src({src,type:'video/mp4'}) → load() → play()
+       → currentTime(恢复) → 对自身 addClass('vjs-selected')
+       → trigger('toggleMenu') → trigger('qualityChange', options)
+     其中 `toggleMenu` 会被 QualityButton.handleClick 处理并切换 `.mwb-show-menu`，
+     导致清晰度菜单显示在屏幕上，这就是用户看到的点击过程。
+     因此这里不 dispatch 任何 click，只按相同顺序执行切换步骤，
+     并且不触发 toggleMenu：标签与选中态由站点自身的 `qualityChange` 监听（updateLabel）更新。
+     档位高低使用站点自带的 `qualityList[].sign`（数值越大越高），不根据文案推断。 */
   var Q_TRIES = 5;      // 组件树是异步建起来的,读不到时最多再等几拍
   var Q_EVERY = 400;
 
@@ -122,7 +122,7 @@
     try { return window.videojs(el) || null; } catch (e) { return null; }
   }
 
-  /** 组件树里的 QualityButton 与它菜单下的档位项 */
+  /** 组件树里的 QualityButton 及其菜单下的档位项 */
   function qualityCtl(player) {
     var btn = null;
     (function walk(c) {
@@ -142,7 +142,7 @@
     return {btn: btn, items: items};
   }
 
-  /** {top, atTop}:top = 该切过去的那一项;atTop = 已经在最高档 */
+  /** {top, atTop}：top = 应切换到的项；atTop = 已经在最高档 */
   function readQuality(ctl) {
     var list = (ctl.btn.options_ && ctl.btn.options_.qualityList) || [];
     var topSrc = null, topSign = -1, i;
@@ -163,7 +163,7 @@
     return out.opt.src === selSrc ? {top: null, atTop: true} : {top: out, atTop: false};
   }
 
-  /** 站点自己那套换档动作,原样走一遍:进度与播放状态都不丢,也不碰弹层 */
+  /** 站点自身的切档流程，按原顺序执行：不丢失进度与播放状态，也不操作弹层 */
   function applyQuality(player, ctl, out) {
     var keep = player.currentTime();
     var wasPaused = player.paused();
@@ -176,15 +176,15 @@
   }
 
   function raiseQuality(host) {
-    /* 去重要按"这条片子的源地址"记,不能只挂一个布尔标记:
-       `.mwb-layer` 这个节点在站点的 SPA 里是常驻的(关掉再点开下一条,还是同一个节点),
-       布尔标记会把第一条之后的所有片子全挡掉 —— 实测第一条升到 1280x720、
-       第二条就停在站点默认那路 853x480。
-       记的是一本"这条片子已处理过的源"账:同一条片子会被绑两次(.mwb-video 与它里面的
-       .video-js,play 的捕获阶段各进一次),换档后站点还会再发一次 play;
-       把这片子全部档位的地址都记进去,也就顺带尊重了用户/站点之后手动调档
-       —— 手动降到标清不该被我们立刻顶回最高。
-       读到一本不含当前地址的新账 = 换了一条片子,重新起账。 */
+    /* 去重需按“这条视频的源地址”记录，不能只用一个布尔标记：
+       `.mwb-layer` 节点在站点的 SPA 中常驻（关闭后再打开下一条，仍是同一个节点），
+       布尔标记会跳过第一条之后的所有视频。实测第一条升到 1280x720，
+       第二条仍停在站点默认的 853x480。
+       这里记录当前视频已处理过的源地址集合：同一条视频会绑定两次（.mwb-video 与其内部的
+       .video-js，play 的捕获阶段各进入一次），切换档位后站点还会再次触发 play；
+       把该视频全部档位的地址都记录进去，也能保留用户或站点之后手动调节的档位，
+       手动降到标清后不应立即切回最高档。
+       如果记录中不包含当前地址，说明切换了视频，重新建立记录。 */
     var root = (host.closest && host.closest('.mwb-layer, .pswp')) || host;
     var vd = root.querySelector ? root.querySelector('video') : null;
     var key = vd ? (vd.currentSrc || vd.src || '') : '';
@@ -196,9 +196,9 @@
       var player = playerOf(host);
       var ctl = player ? qualityCtl(player) : null;
       var r = ctl ? readQuality(ctl) : {top: null, atTop: false};
-      /* 全部档位先记账,再判要不要升 —— 顺序反了这一本就只记到当前那一路。
-         片子一开始就在最高档时账里只有高档地址,用户手动降到标清后 key 变成
-         低档地址、账里查不到,就被当成"换了一条片子"重新起账,下一拍又顶回最高。 */
+      /* 先把全部档位地址记入记录，再判断是否需要升高，顺序相反时只会记录当前一路。
+         视频一开始就在最高档时记录中只有高档地址，用户手动降到标清后 key 变为
+         低档地址、记录中查不到，会被当成“切换了视频”重新记录，下一拍又切回最高档。 */
       if (ctl) {
         var list = (ctl.btn.options_ && ctl.btn.options_.qualityList) || [];
         for (var i = 0; i < list.length; i++) {
@@ -217,13 +217,13 @@
     })();
   }
 
-  /* 画质菜单里"当前这一档"的标记。站点只给自己点中的那个 li 挂 vjs-selected,换档后它会把
-     这批 li 重建一遍(类随之丢掉) —— 实测在播标清时菜单三项全是白字,看不出哪档是当前;
-     而倍速那颗的选中项是带色的,两处不一致。这里按那颗自己显示的文字(它就是当前档)
-     把对应的 li 标回来,颜色与倍速那颗一起走主题蓝(见 theme.js)。
-     时机只有两处需要:按下落在画质那颗上(菜单将开)、我们自己升档之后 —— 菜单只在这两种
-     场合被人看到。写的是类与 aria,不碰 video.js 的 selected() —— 那会 trigger('select'),
-     站点可能接去再换一次源。 */
+  /* 画质菜单中“当前档位”的标记。站点只给自己点中的 li 添加 vjs-selected，切换档位后会
+     重建这批 li（类名随之丢失）。实测播放标清时菜单三项都是白色文字，无法看出当前档位；
+     而倍速菜单的选中项带颜色，两处不一致。这里按倍速按钮旁显示的文字（即当前档位）
+     给对应的 li 恢复标记，颜色与倍速菜单一致使用主题蓝（见 theme.js）。
+     只需在两个时机处理：按下落在画质按钮上（菜单即将打开）、本脚本升档之后，
+     菜单只在这两种情况下显示。只写类名与 aria，不改 video.js 的 selected()，
+     因为那会 trigger('select')，站点可能据此再次切换源。 */
   function markQuality(host) {
     var btn = host.querySelector ? host.querySelector('.mwb-quality-button') : null;
     if (!btn && host.classList && host.classList.contains('mwb-quality-button')) btn = host;
@@ -240,18 +240,18 @@
     }
   }
 
-  /* ---- 倍速:插在站点那颗画质按钮的左边,菜单沿用 video.js 那一套类 ----
-     站点画质那颗是 `.mwb-quality-button`(绝对定位,right:60px、宽 24),弹层是
-     `.vjs-menu > .vjs-menu-content > li.vjs-menu-item`,选中项加 `vjs-selected`(站点原色是橙,
-     两处菜单的字色都改成主题蓝,见 theme.js)。倍速这颗照同一套结构建(形状/选中态/字号都是
-     站点自己的 CSS,不另画一份),
-     只把"开"这一态挂在自己的 `bw-speed-open` 上 —— 站点那条 `.mwb-show-menu` 只认它自己的按钮。
-     变速只走 video.js 现成的 `player.playbackRate()`(拿不到播放器就退到 video.playbackRate),
-     不碰站点的画质组件,也不模拟它的点击。 */
+  /* ---- 倍速：插在站点画质按钮左侧，菜单沿用 video.js 的类名 ----
+     站点的画质按钮是 `.mwb-quality-button`（绝对定位，right:60px、宽 24），弹层是
+     `.vjs-menu > .vjs-menu-content > li.vjs-menu-item`，选中项添加 `vjs-selected`（站点原色为橙，
+     两处菜单的文字颜色都改成主题蓝，见 theme.js）。倍速按钮按相同结构创建（形状、选中态、字号
+     都使用站点自身的 CSS，不另写一份），
+     只在自身节点上用 `bw-speed-open` 标记展开状态：站点的 `.mwb-show-menu` 只对它自己的按钮生效。
+     变速只调用 video.js 现成的 `player.playbackRate()`（拿不到播放器时退回 video.playbackRate），
+     不修改站点的画质组件，也不模拟点击。 */
   var RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
-  /* 按钮上:没调过写"倍速"(与站点那颗同字号同字族),调过写当前档位。
-     菜单里每一项一律写档位 —— "倍速"是控件的名字,不是一档速度。 */
+  /* 按钮上：未调整过显示“倍速”（与站点画质按钮同字号同字族），调整过显示当前档位。
+     菜单每一项统一显示档位，“倍速”是控件名称，不对应某一档速度。 */
   function speedLabel(r) {
     return r === 1 ? '倍速' : String(r) + 'x';
   }
@@ -289,7 +289,7 @@
     });
   }
 
-  /** 往一个 .bw-speed 节点上装出档位菜单;读写走传进来的 api(播放器路径与看图器路径各一套) */
+  /** 在 .bw-speed 节点上创建档位菜单；读写通过传入的 api 完成（播放器路径与看图器路径各一套） */
   function mountSpeed(el, api) {
     if (el.querySelector('.vjs-menu')) return el;      // 装过了
     el.classList.add('vjs-menu-button', 'vjs-menu-button-popup', 'vjs-control');
@@ -347,8 +347,8 @@
     bar.insertBefore(el, bar.querySelector('.mwb-quality-button'));
     host.__bwSpeedEl = el;
     paintSpeed(el, speedOf(host));
-    // 点别处就收起。挂在宿主上而不是 document:这一族的播放器浮层本来就铺满整屏,
-    // 而绑在 document 上的话,节点被换掉后那个监听还会拽着旧元素不放。
+    // 点击其它位置时收起。监听绑定在宿主上：这一族播放器浮层铺满整屏，
+    // 绑定在 document 上时，节点被替换后监听会保留旧元素引用。
     host.addEventListener('pointerdown', function (e) {
       if (!el.isConnected || !el.classList.contains('bw-speed-open')) return;
       if (el.contains(e.target)) return;
@@ -357,7 +357,7 @@
     return true;
   }
 
-  /* 控制条与画质那颗都是异步建起来的,和 raiseQuality 同一套重试节奏 */
+  /* 控制条与画质按钮都是异步创建的，与 raiseQuality 使用同一套重试节奏 */
   function ensureSpeed(host) {
     if (host.__bwSpeedEl && host.__bwSpeedEl.isConnected) return;
     if (buildSpeed(host)) { host.__bwSpeedTry = 0; return; }
@@ -365,29 +365,28 @@
     if (++host.__bwSpeedTry < Q_TRIES * 2) setTimeout(function () { ensureSpeed(host); }, Q_EVERY);
   }
 
-  /* ---- 看图器里真视频的控件条 ----
-     多视频 / 图文混合的微博,站点走的是看图器(.pswp)而不是它自己的播放器,那一层里只有裸
-     <video>:0 个 video-js、0 条控制条,点画面也不响应。浏览器自带的控件条又没法改样式
-     (在闭 shadow root 里),所以要统一成站点那条只能自己搭。
-     搭法是"借壳":容器标成 video-js + vjs-controls-enabled/vjs-has-started/vjs-user-active,
-     子节点用 vjs-play-control / vjs-mute-control / vjs-current-time / vjs-time-divider /
+  /* ---- 看图器中真视频的控件条 ----
+     多视频 / 图文混合的微博，站点使用看图器（.pswp）而不是自己的播放器，该层中只有未包装的
+     <video>：0 个 video-js、0 条控制条，点击画面也无响应。浏览器自带的控件条无法修改样式
+     （位于闭合的 shadow root 内），要统一成站点的样式只能自行搭建。
+     做法是复用 video.js 的类名结构：容器标记为 video-js + vjs-controls-enabled/vjs-has-started/vjs-user-active，
+     子节点使用 vjs-play-control / vjs-mute-control / vjs-current-time / vjs-time-divider /
      vjs-duration / vjs-progress-control(.vjs-progress-holder > .vjs-load-progress +
-     .vjs-play-progress) / vjs-fullscreen-control —— 36 高、上透明下 50% 黑的渐变、白字、
-     48 一格、VideoJS 图标字体,全是站点已经加载好的那份 CSS,我们只写定位与行为。
-     每颗按钮都要带 vjs-button:图标字号那条是 `.vjs-button > .vjs-icon-placeholder:before`,
-     漏了它那颗音量键会退回 1em(12px),比播放/全屏的 1.8em(21.6px)小一整号。
-     live 图与动图不在此列(见下面 clipKind)。 */
-  /* 站点把"点开就是循环放一小段"的两种卡片都渲染成 <video>(live 图 / 动图),
-     它们不该有播放器控件条。判据统一放在 clip_kind.js(直链标记 livephoto= / gif_mp4,
-     元数据未到之前不猜),这里只查 BwClip;脚本万一没注入,退回"按视频处理",
-     与旧行为一致。 */
+     .vjs-play-progress) / vjs-fullscreen-control。36 高、上透明下 50% 黑的渐变、白字、
+     48 一格、VideoJS 图标字体，都来自站点已加载的 CSS，本脚本只负责定位与行为。
+     每个按钮都要带 vjs-button：图标字号规则是 `.vjs-button > .vjs-icon-placeholder:before`，
+     漏掉后音量按钮会退回 1em（12px），比播放/全屏按钮的 1.8em（21.6px）小一档。
+     live 图与动图不在此列（见下文 clipKind）。 */
+  /* 站点把“点开即循环播放一小段”的两种卡片都渲染成 <video>（live 图 / 动图），
+     它们不应显示播放器控件条。判据统一放在 clip_kind.js（直链标记 livephoto= / gif_mp4，
+     元数据未到之前不推断），这里只查询 BwClip；脚本未注入时按视频处理，与旧行为一致。 */
   function clipKind(v) {
     return window.BwClip && window.BwClip.kindOf ? window.BwClip.kindOf(v) : 'video';
   }
 
-  /* 横滑 seek 看两件事:片子有正时长(能 seek),且确实按"真视频"分类。
-     看图器里 live 图/动图横滑要留给站点翻页。旧实现拿 duration<10s 猜循环短片,
-     会把 10 秒内的真视频也挡掉 —— 现改查同一套标记。 */
+  /* 横滑 seek 需要满足两点：视频有正时长（可以 seek），且分类为“真视频”。
+     看图器中 live 图/动图横滑要留给站点翻页。旧实现用 duration<10s 推断循环短片，
+     会把 10 秒内的真视频也排除，现在改为查询同一套标记。 */
   function canSeek(video, gallery) {
     if (!video || !isFinite(video.duration) || video.duration <= 0) return false;
     return !gallery || clipKind(video) === 'video';
@@ -401,8 +400,8 @@
     return p;
   }
 
-  /* 当前这一页的真视频:矩形落在视口里、且分类确实是 video。
-     分类未知(直链还没到/元数据没到)时也先不建条,避免动图先冒条再收回。 */
+  /* 当前页的真视频：矩形位于视口内，且分类为 video。
+     分类未知（直链未到/元数据未到）时也不创建控件条，避免动图先出现控件条再收回。 */
   function galVideo(p) {
     var vs = p.querySelectorAll('video');
     for (var i = 0; i < vs.length; i++) {
@@ -414,8 +413,8 @@
     return null;
   }
 
-  /* 当前这根控件条。旧的"每建一根条各挂一套 window/document 监听"会在图库重建后
-     累积,且闭包一直拽着旧条;改成全局只挂一套、经 galCur 转发到当前条。 */
+  /* 当前控件条。旧的“每创建一个条各挂一套 window/document 监听”会在图库重建后
+     累积，且闭包一直引用旧控件条；改为全局只挂一套，通过 galCur 转发到当前条。 */
   var galCur = null;
 
   function watchGalleryGlobals() {
@@ -459,9 +458,9 @@
             '<span class="vjs-icon-placeholder"></span><span class="vjs-control-text">全屏</span></button>' +
         '</div>';
       p.appendChild(bar);
-      /* 站点给 :fullscreen 里的 .video-js 写了铺满整屏的规则(它自己的视频页要占满),
-         同为 !important 时它比特异性还高 —— 只有内联 !important 压得住。
-         不压的话全屏时这条会撑成一整屏高,把画面上的点击全接走。 */
+      /* 站点给 :fullscreen 内的 .video-js 写了占满整屏的规则（其视频页需要铺满），
+         同为 !important 时优先级更高，只有内联 !important 可以覆盖。
+         不覆盖时全屏下该控件条会被拉成整屏高，拦截画面上的所有点击。 */
       bar.style.setProperty('height', '36px', 'important');
       bar.style.setProperty('top', 'auto', 'important');
       wireGalBar(p, bar);
@@ -477,8 +476,8 @@
       if (cur === vid) return;
       cur = vid;
       wake();
-      /* 换到下一段片子时把这一层记住的倍速再应用一次:预加载的那条可能早就元数据
-         就绪,不会再有 loadedmetadata,只做"切换绑定"的话它仍是 1×。 */
+      /* 切换到下一段视频时再应用一次该层记录的倍速：预加载的视频可能早已元数据就绪，
+         不会再次触发 loadedmetadata，如果只做“切换绑定”，它仍是 1×。 */
       if (vid && typeof window.__bwSpeedPref === 'number' && vid.playbackRate !== window.__bwSpeedPref) {
         try { vid.playbackRate = window.__bwSpeedPref; } catch (e) { /* ignore */ }
       }
@@ -500,11 +499,11 @@
       bar.classList.toggle('vjs-playing', !x.paused);
       bar.classList.toggle('vjs-paused', !!x.paused);
       bar.classList.toggle('vjs-ended', !!x.ended);
-      // 站点那条暂停时是常驻的(它的规则要 vjs-playing)—— 停下来就把条子叫回来
+      // 站点控件条在暂停时保持显示（其规则依赖 vjs-playing），暂停时恢复控件条显示
       if (x.paused) wake();
-      /* 播放/暂停的字形看的是**按钮上**的 vjs-playing(video.js 的选择器是
-         `.video-js .vjs-play-control.vjs-playing .vjs-icon-placeholder:before`),
-         只挂容器会永远停在"▶"。 */
+      /* 播放/暂停图标取决于**按钮上**的 vjs-playing（video.js 的选择器是
+         `.video-js .vjs-play-control.vjs-playing .vjs-icon-placeholder:before`），
+         只挂在容器上会一直显示“▶”。 */
       var pb = bar.querySelector('.vjs-play-control');
       if (pb) pb.classList.toggle('vjs-playing', !x.paused);
       var m = bar.querySelector('.vjs-mute-control');
@@ -529,12 +528,12 @@
         }
       } catch (e) { /* ignore */ }
       paintSpeed(bar.__speedEl, x.playbackRate || 1);
-      /* 条子摆在**整层看图器的底边**(用户要的"页面底部"),不跟着画面下沿跑 ——
-         画面在竖屏里通常是居中一条,贴着它放就等于悬在屏幕中间。
-         左右仍按画面的矩形收,横屏全屏时条子只占画面那一段。
-         这三行必须是 important 的内联样式:站点给 :fullscreen 里的 .video-js 写了
-         `width/height:100% !important`(它自己的视频页要铺满整屏),借壳的容器也吃这条,
-         普通内联压不住 —— 实测全屏后条子被拉成整屏宽,最右那颗全屏键甩出屏外 66px。 */
+      /* 控件条位于**整层看图器的底边**（用户要求的“页面底部”），不随画面下沿移动：
+         竖屏画面通常居中，贴着画面下沿会悬在屏幕中间。
+         左右仍按画面矩形收缩，横屏全屏时控件条只占画面那一段。
+         这三行必须是 important 的内联样式：站点给 :fullscreen 内的 .video-js 写了
+         `width/height:100% !important`（其视频页需要铺满整屏），复用类名的容器也受此规则影响，
+         普通内联样式无法覆盖。实测全屏后控件条被拉成整屏宽，最右侧全屏按钮超出屏幕 66px。 */
       var pr = p.getBoundingClientRect(), vr = x.getBoundingClientRect();
       bar.style.setProperty('left', Math.round(Math.max(0, vr.left - pr.left)) + 'px', 'important');
       bar.style.setProperty('width', Math.round(Math.min(pr.width, vr.width)) + 'px', 'important');
@@ -559,11 +558,11 @@
         try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch (err) { /* ignore */ }
         return;
       }
-      /* 全屏请求发给整层看图器而不是 <video>:HTML5 全屏只渲染 :fullscreen 那棵子树,
-         只让 video 进全屏的话这条控件条就不在子树里,又变成"全屏后没控件"。 */
-      /* 这条条子挂在整层看图器上,不在播放器宿主里,按它不会经过 bind() 那条 pushAspect
-         的捕获链 —— 原生手里可能还是上一条片子的比例,或者压根没有(默认横屏)。
-         发请求之前先按当前这条报一次,竖片才不会被横过来。 */
+      /* 全屏请求发给整层看图器而不是 <video>：HTML5 全屏只渲染 :fullscreen 子树，
+         只让 video 进入全屏时控件条不在子树中，全屏后没有控件。 */
+      /* 该控件条挂在整层看图器上，不在播放器宿主内，点击不会经过 bind() 中 pushAspect
+         的捕获链，原生侧可能仍保留上一条视频的比例，或者没有记录（默认横屏）。
+         发请求前先按当前视频上报一次，避免竖屏视频被显示为横屏。 */
       var gx = v();
       if (gx && gx.videoWidth && window.BwNative && window.BwNative.setVideoAspect) {
         window.BwNative.setVideoAspect(gx.videoWidth, gx.videoHeight);
@@ -579,7 +578,7 @@
         paint();
       }
     });
-    /* 拖进度:按下/拖动都按 holder 的矩形换算成时间,期间不碰站点的翻页 */
+    /* 拖动进度：按下/拖动都按 holder 的矩形换算时间，期间不触发站点翻页 */
     var hold = bar.querySelector('.vjs-progress-holder');
     var seekTo = function (clientX) {
       var x = v(); if (!x || !isFinite(x.duration)) return;
@@ -605,22 +604,22 @@
     };
     bar.querySelector('.vjs-progress-control').addEventListener('pointerup', endDrag);
     bar.querySelector('.vjs-progress-control').addEventListener('pointercancel', endDrag);
-    /* 这两条全局监听由 watchGalleryGlobals 只挂一次,target 一律转发给当前条 ——
-       旧写法在每根新条上各挂一对,图库重建后旧闭包连同旧控件一直留在 window 上。 */
+    /* 这两条全局监听由 watchGalleryGlobals 只注册一次，target 统一转发给当前条，
+       旧写法在每个新条上各挂一对，图库重建后旧闭包与旧控件一直留在 window 上。 */
     bar.__endDrag = endDrag;
-    /* 收起倍速菜单:按下落在条子外面就收 */
+    /* 收起倍速菜单：按下位置在控件条之外时收起 */
     p.addEventListener('pointerdown', function (e) {
       var el = bar.__speedEl;
       if (!el || !el.classList.contains('bw-speed-open')) return;
       if (el.contains(e.target)) return;
       el.classList.remove('bw-speed-open');
     }, true);
-    /* ---- 闲置自动收 + 点画面翻显隐 ----
-       站点那条靠 video.js 的 user-active 态:实测约 2s 没有活动就把 vjs-user-inactive 挂上,
-       控制条 opacity 归 0、pointer-events 变 none(所以收起来之后不吃点击)。这里翻同一对类,
-       淡入淡出与"藏起来不挡手"都由站点已加载的那份 CSS 出。
-       "点画面"这一手势在看图器里本来是空的(裸 <video> 点着不应),就派给显隐;
-       判定用按下-抬起的位移与时序:横滑翻页、拖进度、长按倍速都不满足(>12px 或 >350ms)。 */
+    /* ---- 闲置自动隐藏 + 点击画面切换显隐 ----
+       站点控件条依赖 video.js 的 user-active 态：实测约 2s 无活动就添加 vjs-user-inactive，
+       控制条 opacity 变为 0、pointer-events 变为 none（隐藏后不再接收点击）。这里切换同一对类，
+       淡入淡出与隐藏后不拦截点击都由站点已加载的 CSS 实现。
+       “点击画面”在看图器中原本没有处理（未包装的 <video> 点击不响应），因此用于切换显隐；
+       判定依据按下-抬起的位移与时间：横滑翻页、拖动进度、长按倍速都不满足（>12px 或 >350ms）。 */
     var hideAt = 0;
     function wake() {
       bar.classList.remove('vjs-user-inactive');
@@ -634,7 +633,7 @@
     bar.__idle = function () {
       if (!hideAt || Date.now() < hideAt) return;
       var el = bar.__speedEl;
-      // 菜单开着不收,顺手把时限往后推一格
+      // 菜单展开时不隐藏，同时顺延自动隐藏的计时
       if (el && el.classList.contains('bw-speed-open')) { hideAt = Date.now() + 2000; return; }
       sleep();
     };
@@ -653,7 +652,7 @@
       tt = 0;
       if (bar.contains(e.target) || moved > 12 || dur > 350) return;
       var x = v();
-      // 暂停时站点那条是常驻的(它的规则要 vjs-playing),这时点画面只把它叫醒
+      // 暂停时站点控件条保持显示（其规则依赖 vjs-playing），此时点击画面只恢复控件条显示
       if (bar.classList.contains('vjs-user-inactive') || !x || x.paused) wake();
       else sleep();
     }, true);
@@ -679,11 +678,11 @@
     if (bar.__idle) bar.__idle();
   }
 
-  /* 站点的画质菜单只在自己那颗按钮上翻 `.mwb-show-menu`(实测挂上 display:block、摘掉 display:none),
-     点画面、点进度条、点别处都不收 —— 菜单就一直杵在屏幕上,要再点一次画质才翻得回去。
-     这里补"点空白处收起":按下落在按钮之外就把类摘掉。落在菜单项上不算"外面"
-     (菜单是按钮的子节点),所以选档位照旧走站点自己的处理。
-     挂在 document 而不是播放器宿主上:这条与"哪个播放器"无关,且整份脚本有 __bwSeekReady 守卫,
+  /* 站点的画质菜单只在自身按钮上切换 `.mwb-show-menu`（实测添加 display:block、移除 display:none），
+     点击画面、进度条或其它位置都不收起，菜单会一直显示在屏幕上，需要再点一次画质按钮才收起。
+     这里补充“点击空白处收起”：按下位置在按钮之外时移除该类。按在菜单项上不算“外面”
+     （菜单是按钮的子节点），选择档位仍由站点自身处理。
+     监听绑定在 document 而不是播放器宿主上：该行为与具体播放器无关，且整份脚本有 __bwSeekReady 守卫，
      一次页面加载只注册一个监听。 */
   document.addEventListener('pointerdown', function (e) {
     var open = document.querySelectorAll('.mwb-quality-button.mwb-show-menu');
@@ -698,9 +697,9 @@
     host.__bwSeekBound = true;
     var gallery = inGallery(host);
 
-    /* 按到哪个播放器,就把那条片子的真实比例报给原生 —— 全屏方向要按它定,
-       而 onShowCustomView 那一刻原生侧看不到视频尺寸(容器树只有 0x0 的 FrameLayout)。
-       loadedmetadata 不冒泡,但捕获阶段照样经过宿主,所以两个都挂在 host 上。 */
+    /* 按下哪个播放器，就把该视频的真实宽高比报给原生：全屏方向按此确定，
+       而 onShowCustomView 时原生侧无法获取视频尺寸（容器树只有 0x0 的 FrameLayout）。
+       loadedmetadata 不冒泡，但捕获阶段会经过宿主，所以两个事件都挂在 host 上。 */
     function pushAspect() {
       var v = videoOf(host);
       if (v && v.videoWidth && window.BwNative && window.BwNative.setVideoAspect) {
@@ -709,19 +708,19 @@
     }
     host.addEventListener('pointerdown', pushAspect, true);
     host.addEventListener('loadedmetadata', pushAspect, true);
-    /* play 不冒泡,但捕获阶段照样经过宿主。站点自己也会在换档后重新触发 play,
-       raiseQuality 按"这条片子的源地址"去重,换档后那一次只会读到"已在最高档"。 */
+    /* play 不冒泡，但捕获阶段会经过宿主。站点自身在换档后也会重新触发 play，
+       raiseQuality 按“这条视频的源地址”去重，换档后的那次只会得到“已在最高档”的结果。 */
     host.addEventListener('play', function () { raiseQuality(host); }, true);
-    /* 按下落在画质那颗上 = 菜单将开,趁这一拍把"当前档"标回去(捕获阶段,站点的开菜单在后头) */
+    /* 按下落在画质按钮上表示菜单即将打开，此时把“当前档”标记恢复（捕获阶段，站点打开菜单在之后） */
     host.addEventListener('pointerdown', function (e) {
       var t = e.target;
       if (t && t.closest && t.closest('.mwb-quality-button')) markQuality(host);
     }, true);
 
-    /* 倍速那颗:控制条建好才有地方插,交给 ensureSpeed 自己重试。
-       换画质会走一遍 src()+load(),新元数据到达时速率会被打回 1x —— 所以在
-       loadedmetadata 上把这一层记住的值再按一次(只在"确实不等于记住值"时动手,
-       免得和站点自己的 ratechange 来回咬)。 */
+    /* 倍速按钮：控制条创建后才能插入，交给 ensureSpeed 自行重试。
+       切换画质会执行 src()+load()，新元数据到达时播放速率会重置为 1x，因此在
+       loadedmetadata 时重新应用该层记录的倍速（仅在确实不等于记录值时设置，
+       避免与站点自身的 ratechange 处理反复触发）。 */
     ensureSpeed(host);
     host.addEventListener('loadedmetadata', function () {
       ensureSpeed(host);
@@ -737,7 +736,7 @@
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       if (isProgressBar(e.target)) return;
       video = videoOf(host);
-      // 看图器里的 live 图/动图:横滑归站点翻页(按标记判定,不再看时长)
+      // 看图器里的 live 图/动图：横滑交给站点翻页（按标记判定，不再按播放时长）
       if (!canSeek(video, gallery)) { video = null; return; }
       startX = e.clientX;
       startY = e.clientY;
@@ -750,7 +749,7 @@
       var dx = e.clientX - startX;
       var dy = e.clientY - startY;
       if (!scrubbing) {
-        // 横向不占优就交还给页面(点击 / 纵向滚动)
+        // 横向位移不占优时交给页面处理（点击 / 纵向滚动）
         if (Math.abs(dx) < START_THRESHOLD || Math.abs(dx) < Math.abs(dy)) return;
         scrubbing = true;
       }
@@ -765,7 +764,7 @@
 
     function end() {
       if (scrubbing) {
-        // 松手后尽快收起示意,但留一点时间让人看清落点
+        // 松手后尽快隐藏示意，但保留少量时间让用户看清落点
         clearTimeout(hudTimer);
         if (hud) hudTimer = setTimeout(function () { hud.classList.remove('on'); }, 450);
       }
@@ -776,17 +775,17 @@
     host.addEventListener('pointerup', end, true);
     host.addEventListener('pointercancel', end, true);
 
-    // 横向手势不让页面跟着滚,纵向仍正常滚动
+    // 横向手势阻止页面跟随滚动，纵向仍正常滚动
     host.style.touchAction = 'pan-y';
-    /* "点开播放"那一层是铺满整屏的浮层(实测 .mwb-layer 与它里面的 .mwb-video 都是
-       0,0,411,840):在它上面竖滑,后面那叠微博会跟着滚 —— 用户报的"视频播放界面上下滑动,
-       背后的微博也会上下滑动"。
-       锁法试过三种(同一台 WebView、同一条 adb 竖滑、每次都验过手指落点确实在浮层上):
-         ① 浮层 touch-action:none → 照滚 Δ=330,这条路在本 WebView 不成立;
-         ② html,body{overflow:hidden} → Δ=0 但 scrollY 当场从 1588 跳到 0,
-            背后读到一半的位置被甩掉,不能用;
-         ③ 浮层上挂非 passive 的 touchmove + preventDefault → Δ=0 且不动 scrollY。
-       取 ③。菜单那一层例外:条目多到出框时它自己要能滚,那种目标放行。 */
+    /* “点开播放”那一层是铺满整屏的浮层（实测 .mwb-layer 与其内的 .mwb-video 都是
+       0,0,411,840）。在浮层上竖滑时，后面的微博列表也会滚动，这是用户反馈的
+       “视频播放界面上下滑动，背后的微博也会上下滑动”。
+       锁定方式尝试过三种（同一台 WebView、同一条 adb 竖滑、每次都确认手指落点在浮层上）：
+         ① 浮层 touch-action:none → 仍滚动 Δ=330，这种方式在本 WebView 中无效；
+         ② html,body{overflow:hidden} → Δ=0，但 scrollY 会立即从 1588 跳到 0，
+            丢失列表原有位置，不可用；
+         ③ 浮层挂非 passive 的 touchmove + preventDefault → Δ=0 且 scrollY 不变。
+       采用 ③。菜单层例外：条目超出框时它自身需要滚动，这类目标放行。 */
     var layer = host.closest ? host.closest('.mwb-layer') : null;
     if (layer && !layer.__bwScrollLock) {
       layer.__bwScrollLock = true;
@@ -804,29 +803,29 @@
     for (var i = 0; i < hosts.length; i++) {
       if (seekable(hosts[i])) {
         bind(hosts[i]);
-        // 站点重建控制条(换源、重开浮层)后那颗会掉,bind 是幂等的、这里补一次
+        // 站点重建控制条（换源、重新打开浮层）后该按钮会被移除，bind 是幂等的，这里补一次
         if (hosts[i].__bwSeekBound) ensureSpeed(hosts[i]);
       }
     }
     var vids = document.querySelectorAll('video');
     for (var j = 0; j < vids.length; j++) {
-      // 没有 video.js 包装的裸 video:自身作为手势宿主
+      // 没有 video.js 包装的原始 video：自身作为手势宿主
       if (!vids[j].closest || !vids[j].closest('.video-js,.mwb-video,.video-container')) {
         if (seekable(vids[j])) bind(vids[j]);
       }
     }
-    /* 多视频 / 图文混合的微博,点开走的是站点看图器(.pswp)而不是那条 .mwb-layer 播放器:
-       实测里面是裸 <video>、0 个 video-js、0 条控制条,点画面也不响应 —— 用户报的
-       "这种微博的播放页下面没有进度条那一排"就是它。控件条由 buildGalBar 自己搭
-       (借 video.js 的类名吃站点的样式),所以这里一律关掉浏览器原生控件:
-       原生那条在闭 shadow root 里改不了样式,留着就是两种样子叠在一起。
-       live 图与动图不搭也不加(它们是循环短片) —— 分辨统一查 BwClip.kindOf。 */
+    /* 多视频 / 图文混合的微博，点开使用站点看图器（.pswp）而不是 .mwb-layer 播放器：
+       实测里面是未包装的 <video>、0 个 video-js、0 条控制条，点击画面也不响应，用户反馈的
+       “这种微博的播放页下面没有进度条那一排”即此问题。控件条由 buildGalBar 自行创建
+       （复用 video.js 的类名以应用站点样式），因此这里统一关闭浏览器原生控件：
+       原生控件位于闭合的 shadow root 内无法修改样式，保留会与自建控件条同时显示。
+       live 图与动图既不创建也不启用控件条（它们是循环短片），分辨统一调用 BwClip.kindOf。 */
     var groot = liveRoot();
     if (groot) {
       var gal = groot.querySelectorAll('video');
       for (var g = 0; g < gal.length; g++) { if (gal[g].controls) gal[g].controls = false; }
       buildGalBar();
-      /* 翻页是 transform,不一定触发变异观察器 → 看图器开着时自己续一拍 */
+      /* 翻页通过 transform 实现，不一定触发 MutationObserver，看图器打开时主动安排一次刷新 */
       setTimeout(schedule, 600);
     }
   }
