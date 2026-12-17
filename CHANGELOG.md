@@ -10,7 +10,7 @@
 
 下面每条只写用户能感知的变化和它的代价，实现过程与实测数据另有记录。
 
-## [Unreleased]
+## [1.0.11-alpha.1] — 2026-12-17
 
 ### Fixed
 
@@ -589,7 +589,8 @@
 - 深色顶栏切换瞬间的闪烁：已按"预热 `backdrop-filter`"改动，但缺少可复现证据，未验证。
 - 注入规则依赖站点类名，微博改版会导致部分页面样式回退。
 
-[Unreleased]: https://github.com/Noyllopa/pulse/compare/v1.0.10-alpha.1...HEAD
+[Unreleased]: https://github.com/Noyllopa/pulse/compare/v1.0.11-alpha.1...HEAD
+[1.0.11-alpha.1]: https://github.com/Noyllopa/pulse/compare/v1.0.10-alpha.1...v1.0.11-alpha.1
 [1.0.4-alpha.1]: https://github.com/Noyllopa/pulse/compare/v1.0.3-alpha.4...v1.0.4-alpha.1
 [1.0.3-alpha.4]: https://github.com/Noyllopa/pulse/compare/v1.0.3-alpha.3...v1.0.3-alpha.4
 [1.0.3-alpha.3]: https://github.com/Noyllopa/pulse/compare/v1.0.3-alpha.2...v1.0.3-alpha.3
