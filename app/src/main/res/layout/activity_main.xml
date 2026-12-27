@@ -4,7 +4,7 @@
     android:layout_height="match_parent"
     android:background="@color/app_background">
 
-    <!-- 平板/手机布局差异全部由注入的 theme.js CSS 处理 -->
+    <!-- 手机和平板的页面布局差异由 theme.js 处理 -->
     <FrameLayout
         android:id="@+id/content_holder"
         android:layout_width="match_parent"

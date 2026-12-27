@@ -1,15 +1,12 @@
 /**
- * 向原生能力发起调用的统一入口。
+ * 统一处理页面对原生功能的调用。
  *
- * 页面脚本统一调用 window.BwNative.xxx(...)，由这里转发给原生：
- *  - 新 WebView：原生通过 addWebMessageListener 注册了带来源白名单的对象
- *    （window.BwBridge），这里把调用编码为 JSON 数组 ["方法名", 参数…] 发送。
- *    来源与是否为主框架由原生在每次收到消息时校验。
- *  - 旧 WebView（不支持 WEB_MESSAGE_LISTENER）：原生退回 addJavascriptInterface，
- *    window.BwNative 就是原生注入的接口对象，这里不做处理。
+ * 页面通过 window.BwNative.xxx(...) 调用原生功能：
+ * - 新版 WebView 使用 window.BwBridge，将方法和参数编码为 JSON 数组后发送。
+ *   原生收到消息后，会校验页面来源和主框架。
+ * - 旧版 WebView 使用 addJavascriptInterface 注入 window.BwNative，无需再次包装。
  *
- * 两者都不存在时（第三方页面不会注入 BwBridge）不创建占位对象：
- * 页面脚本会检查 window.BwNative 是否存在，缺失时使用自身的降级分支。
+ * 第三方页面不会注入 BwBridge。此时也不创建占位对象，让页面使用自己的降级方案。
  */
 (function () {
   if (window.BwNative || !window.BwBridge) return;
@@ -22,7 +19,7 @@
     api[name] = function () {
       var args = [name];
       for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
-      try { window.BwBridge.postMessage(JSON.stringify(args)); } catch (e) { /* ignore */ }
+      try { window.BwBridge.postMessage(JSON.stringify(args)); } catch (e) { /* 忽略发送失败 */ }
     };
   });
   window.BwNative = api;

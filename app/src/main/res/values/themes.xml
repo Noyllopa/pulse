@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 系统栏与应用背景同色,深浅色自动跟随(values-night / values-v31) -->
+    <!-- 系统栏使用应用背景色，并跟随 values-night 和 values-v31 中的配置 -->
     <style name="Theme.Pulse" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="android:statusBarColor">@color/app_background</item>
         <item name="android:navigationBarColor">@color/app_background</item>

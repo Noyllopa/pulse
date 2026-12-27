@@ -14,7 +14,7 @@ permissions:
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
-  # runner 在境外,不吃国内镜像:settings.gradle.kts 里插件仓库那一层只看这个变量
+  # GitHub Actions 不使用国内镜像，插件仓库也读取此变量
   PULSE_NO_MIRROR: "1"
 
 jobs:
@@ -40,7 +40,7 @@ jobs:
           set -euo pipefail
           KS="$RUNNER_TEMP/pulse-release.jks"
           printf '%s' "$PULSE_KEYSTORE" | base64 -d > "$KS"
-          # 只验证库能被口令打开、alias 确实在里面,不输出任何内容
+          # 校验密钥库密码和别名，不输出密钥内容
           keytool -list -keystore "$KS" -storetype PKCS12 \
             -storepass "$PULSE_KEYSTORE_PASSWORD" >/dev/null
           keytool -list -keystore "$KS" -storetype PKCS12 -alias "$PULSE_KEY_ALIAS" \
@@ -56,11 +56,11 @@ jobs:
       - name: 构建并签名
         run: |
           set -eo pipefail
-          # runner 在境外,不吃国内镜像(见 settings.gradle.kts 的注释)
+          # GitHub Actions 不使用国内镜像
           ./gradlew assembleRelease --no-daemon --stacktrace -Ppulse.outDir=dist \
             -Ppulse.noMirror 2>&1 | tee "$RUNNER_TEMP/build.log"
 
-      # 日志正文要登录才看得到;提成 annotation 才能被未登录的 API 读到
+      # 将关键错误提取为 annotation，便于未登录时通过 API 查看
       - name: 失败时抛出关键日志
         if: failure()
         run: |
@@ -93,7 +93,7 @@ jobs:
           ver = sys.argv[1]
           src = pathlib.Path('CHANGELOG.md').read_text(encoding='utf-8')
           m = re.search(r'^## \[?%s\]?[^\n]*\n(.*?)(?=^## |\Z)' % re.escape(ver), src, re.S | re.M)
-          # 章节末尾常跟着 [Unreleased]: https://… 这类链接定义,渲染出来是多余的一行
+          # 过滤章节末尾的链接定义，避免发布说明出现多余行
           lines = [l for l in (m.group(1).splitlines() if m else [])
                    if not re.match(r'^\[[^\]]+\]:\s+\S+\s*$', l)]
           body = '\n'.join(lines).strip()
@@ -110,7 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           VER="${TAG#v}"
-          # 重跑要无害:已发布过就到此为止,不报错也不重复建
+          # 已存在同名 Release 时直接结束，避免重复创建
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG 已存在,跳过创建"
             exit 0

@@ -1,20 +1,18 @@
 /**
- * pulse 视频播放器上的两项功能：滑动快进快退，以及点开播放时默认切换到最高画质。
+ * 为视频播放器添加横滑调整进度、画质切换、倍速菜单和全屏方向处理。
  *
- * 只使用站点自身的接口：进度通过 video.js 现有的 currentTime 设置（进度条与时间文本由站点更新），
- * 画质通过站点播放器自身的 `player.src()` 及其 `qualityChange` 事件切换，不模拟点击，
- * 不弹出站点的清晰度菜单，用户看不到切换过程。不另外实现控制层。
- * 纵向手势仍交给页面滚动，进度条上的拖动仍由站点处理。
- * 全屏看图（.pswp）中只有真视频启用该手势，live 图与动图交给站点翻页。
- * 同一宿主下还处理一件事：按到播放器时把视频真实宽高比报给原生，全屏方向按此确定。
+ * 进度和画质通过 video.js 接口设置，不模拟点击，也不重复创建站点已有的控制层。
+ * 纵向手势仍用于页面滚动。看图器中的普通视频可以横滑调整进度，
+ * live 图和动图的横滑仍用于翻页。按下播放器时，将视频宽高比传给原生，
+ * 用于确定全屏方向。
  */
 (function () {
   if (!document.documentElement) return;
   if (window.__bwSeekReady) return;
   window.__bwSeekReady = true;
 
-  var FULL_SWIPE_SECONDS = 60;   // 拖满整个播放器宽度 = 60s
-  var START_THRESHOLD = 10;      // 超过这个横向位移才算拖动，避免拦截点击
+  var FULL_SWIPE_SECONDS = 60;   // 横向拖过整个播放器宽度时调整 60 秒
+  var START_THRESHOLD = 10;      // 横向位移超过此值才识别为拖动，避免拦截点击
 
   function secondsPerPx(host) {
     var w = host.getBoundingClientRect().width || 1;
@@ -34,33 +32,24 @@
     return host.querySelector('video') || host;
   }
 
-  /* 只处理“点开后在播放”的那一层。信息流里的缩略图是 div.mwb-video.mwbv-play，挂在
-     div.card-video 下，与站点实际播放使用的 div.video-player.mwb-layer 里的
-     .video-js 是两个不同节点（实测）。在缩略图上横滑既不应切换进度，也不应拦截
-     本应属于卡片的横向手势（绑定后还会额外写入 touch-action:pan-y）。
-     看图器 .pswp 中仍按下文的时长规则决定是否让给翻页。 */
+  /* 只处理 .mwb-layer 播放浮层和 .pswp 看图器。
+     信息流中的视频缩略图使用其他节点，不应绑定进度手势或修改触摸行为。 */
   function seekable(host) {
-    /* 看图器中自建的控件容器也带有 video-js 类（为了复用站点样式），
-       不要把它当作播放器重复绑定，它内部没有 video，绑定只会增加一套手势与重试。 */
+    /* .bw-gbar 是看图器中复用站点样式的控件容器，不是播放器，不能重复绑定。 */
     if (host.classList && host.classList.contains('bw-gbar')) return false;
     return !!(host.closest && host.closest('.mwb-layer, .pswp'));
   }
 
-  /* 站点的全屏看图（photoswipe）本身是横向翻页容器，而 live 图/动图在其中
-     渲染为一张视频卡片（见 mvGallery 给 slide 设置的内容）。该卡片上的横滑
-     是翻页还是拖动进度，按视频时长判断：几秒的 live 图拖动进度没有实际意义，交给翻页；
-     几十秒以上的真视频仍由手势拖动进度。时长要到手势发生时才能确定（元数据异步到达），
-     拿不到时长时一律交给翻页，避免出现无法翻页的情况。 */
+  /* 看图器也用横滑翻页。live 图和动图交给翻页，普通视频用于调整进度；
+     媒体类型尚未确定时不拦截手势。 */
   function inGallery(el) {
     return !!(el.closest && el.closest('.pswp'));
   }
 
-  /* ---- 拖动时的进度与目标时间示意（样式在 theme.js） ---- */
+  /* 拖动时显示目标时间和进度，样式定义在 theme.js */
   var hud = null, hudTimer = null;
 
-  /* 全屏时只有 :fullscreen 子树会被渲染，挂载在 <html> 上的节点不会显示
-     （实测：往 documentElement 添加红色块、往 fullscreenElement 添加绿色块，截屏中只有绿色）。
-     因此示意元素需要挂载到全屏元素内部，否则全屏后横滑看不到进度条。 */
+  /* 全屏时只显示全屏元素的子树，因此提示必须挂载到全屏元素内部。 */
   function hudHost() {
     return document.fullscreenElement || document.webkitFullscreenElement ||
       document.documentElement;
@@ -88,25 +77,45 @@
     return h ? h + ':' + pad(m % 60) + ':' + pad(s) : m + ':' + pad(s);
   }
 
-  function showHud(host, target, dur, hold) {
-    var el = ensureHud(), r = host.getBoundingClientRect();
-    el.style.left = Math.round(r.left + r.width / 2) + 'px';
-    el.style.top = Math.round(r.top + r.height / 2) + 'px';
-    el.querySelector('.t').innerHTML = fmt(target) + ' <em>/ ' + fmt(dur) + '</em>';
-    el.querySelector('.bar i').style.width = (dur > 0 ? Math.min(100, target / dur * 100) : 0) + '%';
+  var raf = window.requestAnimationFrame
+    ? function (fn) { return window.requestAnimationFrame(fn); }
+    : function (fn) { return setTimeout(fn, 16); };
+  var caf = window.cancelAnimationFrame
+    ? function (id) { window.cancelAnimationFrame(id); }
+    : function (id) { clearTimeout(id); };
+
+  function showHud(host, target, dur, hold, rect) {
+    var el = ensureHud(), r = rect || host.getBoundingClientRect();
+    var left = Math.round(r.left + r.width / 2) + 'px', top = Math.round(r.top + r.height / 2) + 'px';
+    var posKey = left + ',' + top;
+    if (el.__bwPosKey !== posKey) {
+      el.__bwPosKey = posKey;
+      el.style.left = left;
+      el.style.top = top;
+    }
+    if (!el.__tEl) {
+      el.__tEl = el.querySelector('.t');
+      el.__barEl = el.querySelector('.bar i');
+    }
+    var html = fmt(target) + ' <em>/ ' + fmt(dur) + '</em>';
+    if (el.__bwHtml !== html && el.__tEl) {
+      el.__bwHtml = html;
+      el.__tEl.innerHTML = html;
+    }
+    var bw = (dur > 0 ? Math.min(100, Math.round(target / dur * 1000) / 10) : 0) + '%';
+    if (el.__bwBarW !== bw && el.__barEl) {
+      el.__bwBarW = bw;
+      el.__barEl.style.width = bw;
+    }
     el.classList.add('on');
     clearTimeout(hudTimer);
     /* hold=true 用于按住拖动期间：保持显示，松手后由调用方重新计时隐藏 */
     if (!hold) hudTimer = setTimeout(function () { el.classList.remove('on'); }, 700);
   }
 
-  /* ---- 按在进度条上的拖动 ----
-     站点播放器的 video.js 在拖动时只在 seek 完成后刷新进度条和当前时间文本，
-     拖动过程中两者会停在上一个位置；看图器自建的控件条只在进度控件自身监听移动，
-     手指移出控件后收不到后续事件，拖动时也没有时间提示。
-     这里统一在 document 捕获阶段接管两种进度条上的拖动：按手指横坐标直接换算时间，
-     立即更新进度条、当前时间文本和居中提示框，松手后保留短暂时间显示落点。
-     纵向滑动与视频画面上的横滑快进仍由原来的逻辑处理。 */
+  /* 统一处理站点播放器和看图器的进度条拖动。
+     拖动过程中根据手指位置更新播放时间、进度条和提示，松手后短暂保留提示。
+     监听放在 document 的捕获阶段，确保手指移出进度条后仍能继续处理。 */
   var pdrag = null, pdragSeq = 0, swallowClickUntil = 0;
 
   function progressContext(target) {
@@ -123,12 +132,20 @@
     var video = gallery ? galVideo(root) : root.querySelector('video');
     if (!video || !canSeek(video, gallery)) return null;
     var holder = pc.querySelector('.vjs-progress-holder') || pc;
-    if (holder.getBoundingClientRect().width < 20) return null;
-    return {pc: pc, holder: holder, root: root, video: video};
+    var hr = holder.getBoundingClientRect();
+    if (hr.width < 20) return null;
+    var box = pc.closest('.video-js') || root;
+    return {
+      pc: pc, holder: holder, root: root, video: video,
+      hleft: hr.left, hw: hr.width, hudRect: rr,
+      pl: holder.querySelector('.vjs-play-progress'),
+      ct: box.querySelector('.vjs-current-time-display'),
+      pv: pc.closest('.video-js'),
+      seekRaf: 0, onTimeUpdate: null
+    };
   }
 
-  /* 站点的当前时间节点由 video.js 在原有文本节点上改写；直接替换 textContent 会让它后续更新时
-     不断追加新的文本节点，这里只改已有文本节点的内容，保持节点结构不变。 */
+  /* 更新已有文本节点的内容，保持站点时间节点的 DOM 结构不变。 */
   function setTimeText(el, text) {
     if (!el) return;
     var node = el.firstChild;
@@ -139,34 +156,59 @@
     }
   }
 
+  function setAttrIfDiff(el, name, val) {
+    if (el.getAttribute(name) !== val) el.setAttribute(name, val);
+  }
+
   function paintProgressDrag(d) {
     var dur = d.video.duration;
     if (!(dur > 0) || !isFinite(dur)) return;
     var pct = Math.max(0, Math.min(100, d.target / dur * 100));
-    var pl = d.holder.querySelector('.vjs-play-progress');
-    if (pl) pl.style.width = pct.toFixed(2) + '%';
-    d.holder.setAttribute('aria-valuenow', pct.toFixed(2));
-    d.holder.setAttribute('aria-valuetext', fmt(d.target) + '/' + fmt(dur));
-    var box = d.pc.closest('.video-js') || d.root;
-    var ct = box.querySelector('.vjs-current-time-display');
-    setTimeText(ct, fmt(d.target));
-    var pv = d.pc.closest('.video-js');
-    if (pv && pv.classList.contains('vjs-user-inactive')) {
-      pv.classList.remove('vjs-user-inactive');
-      pv.classList.add('vjs-user-active');
+    if (d.pl) {
+      var pw = pct.toFixed(2) + '%';
+      if (d.pl.style.width !== pw) d.pl.style.width = pw;
+    }
+    setAttrIfDiff(d.holder, 'aria-valuenow', pct.toFixed(2));
+    setAttrIfDiff(d.holder, 'aria-valuetext', fmt(d.target) + '/' + fmt(dur));
+    setTimeText(d.ct, fmt(d.target));
+    if (d.pv && d.pv.classList.contains('vjs-user-inactive')) {
+      d.pv.classList.remove('vjs-user-inactive');
+      d.pv.classList.add('vjs-user-active');
     }
   }
 
-  function applyDragTarget(d, clientX) {
+  /* 播放器在 timeupdate 中会按实际播放位置回写进度，拖动期间用监听同步回目标位置，
+     替代逐帧无条件重绘；一次拖动只在时间推进或手指移动时更新界面。 */
+  function flushDragSeek(d) {
+    if (d.seekRaf) { try { caf(d.seekRaf); } catch (e) { /* 忽略 */ } d.seekRaf = 0; }
+    if (d.target == null) return;
+    try {
+      if (Math.abs((d.video.currentTime || 0) - d.target) > 0.01) d.video.currentTime = d.target;
+    } catch (e) { /* 忽略处理失败 */ }
+  }
+
+  function applyDragTarget(d, clientX, immediate) {
     var dur = d.video.duration;
     if (!(dur > 0) || !isFinite(dur)) return;
-    var r = d.holder.getBoundingClientRect();
-    var ratio = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+    var ratio = Math.max(0, Math.min(1, (clientX - d.hleft) / Math.max(1, d.hw)));
     d.target = Math.max(0, Math.min(Math.max(0, dur - 0.05), ratio * dur));
-    try { d.video.currentTime = d.target; } catch (e) { /* ignore */ }
+    /* 界面立即跟手，解码器 seek 合并到每帧最多一次 */
     paintProgressDrag(d);
-    showHud(d.root, d.target, dur, true);
+    showHud(d.root, d.target, dur, true, d.hudRect);
     d.shown = d.target;
+    if (immediate) {
+      flushDragSeek(d);
+      return;
+    }
+    if (!d.seekRaf) {
+      d.seekRaf = raf(function () {
+        d.seekRaf = 0;
+        if (pdrag === d) {
+          flushDragSeek(d);
+          if (d.target != null) paintProgressDrag(d);
+        }
+      });
+    }
   }
 
   function onDragMove(e) {
@@ -175,7 +217,7 @@
     e.preventDefault();
     e.stopPropagation();
     if (e.stopImmediatePropagation) e.stopImmediatePropagation();
-    applyDragTarget(pdrag, e.clientX);
+    applyDragTarget(pdrag, e.clientX, false);
   }
 
   function finishProgressDrag(e, canceled) {
@@ -183,20 +225,18 @@
     if (e && e.pointerId != null && pdrag.pointerId != null && e.pointerId !== pdrag.pointerId) return;
     var d = pdrag;
     pdrag = null;
-    if (d.raf) {
-      try { (window.cancelAnimationFrame || clearTimeout)(d.raf); } catch (err) { /* ignore */ }
-      d.raf = 0;
+    flushDragSeek(d);
+    if (d.video && d.onTimeUpdate) {
+      try { d.video.removeEventListener('timeupdate', d.onTimeUpdate); } catch (err) { /* 忽略 */ }
+      d.onTimeUpdate = null;
     }
-    try { window.removeEventListener('pointermove', onDragMove, true); } catch (err) { /* ignore */ }
-    try { window.removeEventListener('pointerup', onDragEnd, true); } catch (err) { /* ignore */ }
-    try { window.removeEventListener('pointercancel', onDragCancel, true); } catch (err) { /* ignore */ }
+    try { window.removeEventListener('pointermove', onDragMove, true); } catch (err) { /* 忽略处理失败 */ }
+    try { window.removeEventListener('pointerup', onDragEnd, true); } catch (err) { /* 忽略处理失败 */ }
+    try { window.removeEventListener('pointercancel', onDragCancel, true); } catch (err) { /* 忽略处理失败 */ }
     try {
       if (d.pc.releasePointerCapture && d.pointerId != null) d.pc.releasePointerCapture(d.pointerId);
-    } catch (err) { /* ignore */ }
-    if (d.target != null) {
-      try { d.video.currentTime = d.target; } catch (err) { /* ignore */ }
-      paintProgressDrag(d);
-    }
+    } catch (err) { /* 忽略处理失败 */ }
+    if (d.target != null) paintProgressDrag(d);
     clearTimeout(hudTimer);
     hudTimer = setTimeout(function () { if (hud) hud.classList.remove('on'); }, canceled ? 200 : 650);
     swallowClickUntil = Date.now() + 400;
@@ -227,23 +267,19 @@
     if (e.stopImmediatePropagation) e.stopImmediatePropagation();
     try {
       if (d.pc.setPointerCapture && e.pointerId != null) d.pc.setPointerCapture(e.pointerId);
-    } catch (err) { /* ignore */ }
+    } catch (err) { /* 忽略处理失败 */ }
     try {
       window.addEventListener('pointermove', onDragMove, {capture: true, passive: false});
       window.addEventListener('pointerup', onDragEnd, true);
       window.addEventListener('pointercancel', onDragCancel, true);
-    } catch (err) { /* ignore */ }
-    applyDragTarget(d, e.clientX);
-    /* 拖动期间站点自身的 timeupdate 仍会刷新进度条和时间文本，这里逐帧重写为手指位置，
-       避免短暂跳回旧的播放位置；同时保持控件条处于展开状态。 */
-    var raf = window.requestAnimationFrame || function (fn) { return setTimeout(fn, 16); };
-    var loop = function () {
+    } catch (err) { /* 忽略处理失败 */ }
+    applyDragTarget(d, e.clientX, true);
+    d.onTimeUpdate = function () {
       if (!pdrag || pdrag.gen !== d.gen) return;
       paintProgressDrag(d);
       if (hud && !hud.classList.contains('on')) hud.classList.add('on');
-      d.raf = raf(loop);
     };
-    d.raf = raf(loop);
+    try { d.video.addEventListener('timeupdate', d.onTimeUpdate); } catch (err) { /* 忽略处理失败 */ }
   }, {capture: true, passive: false});
 
   /* 拖动结束后的兼容点击不再交给站点进度条处理，避免按松手位置再跳一次 */
@@ -258,19 +294,10 @@
     }
   }, true);
 
-  /* ---- 点开播放时默认切换到最高画质：调用站点播放器接口，不模拟点击 ----
-     站点默认选择“标清”（实测点开一条 720p 视频，正在播放的是 853×480 那一路）。
-     清晰度控件是 video.js 组件 `QualityButton`，菜单项是其 MenuItem，
-     站点自身切换档位的流程是：
-       保存 currentTime → player.src({src,type:'video/mp4'}) → load() → play()
-       → currentTime(恢复) → 对自身 addClass('vjs-selected')
-       → trigger('toggleMenu') → trigger('qualityChange', options)
-     其中 `toggleMenu` 会被 QualityButton.handleClick 处理并切换 `.mwb-show-menu`，
-     导致清晰度菜单显示在屏幕上，这就是用户看到的点击过程。
-     因此这里不 dispatch 任何 click，只按相同顺序执行切换步骤，
-     并且不触发 toggleMenu：标签与选中态由站点自身的 `qualityChange` 监听（updateLabel）更新。
-     档位高低使用站点自带的 `qualityList[].sign`（数值越大越高），不根据文案推断。 */
-  var Q_TRIES = 5;      // 组件树是异步建起来的,读不到时最多再等几拍
+  /* 打开视频时通过 video.js 接口切换到最高画质，不模拟点击，也不展开画质菜单。
+     切换时保留播放进度和暂停状态，并通过 qualityChange 让站点更新标签与选中状态。
+     画质高低按 qualityList[].sign 判断，数值越大，画质越高。 */
+  var Q_TRIES = 5;      // 播放器组件异步创建，读取失败时进行有限次重试
   var Q_EVERY = 400;
 
   function playerOf(host) {
@@ -287,7 +314,7 @@
     (function walk(c) {
       if (btn) return;
       var n = null;
-      try { n = typeof c.name === 'function' ? c.name() : null; } catch (e) { /* ignore */ }
+      try { n = typeof c.name === 'function' ? c.name() : null; } catch (e) { /* 忽略处理失败 */ }
       if (n === 'QualityButton') { btn = c; return; }
       (c.children_ || []).forEach(walk);
     })(player);
@@ -335,29 +362,25 @@
   }
 
   function raiseQuality(host) {
-    /* 去重需按“这条视频的源地址”记录，不能只用一个布尔标记：
-       `.mwb-layer` 节点在站点的 SPA 中常驻（关闭后再打开下一条，仍是同一个节点），
-       布尔标记会跳过第一条之后的所有视频。实测第一条升到 1280x720，
-       第二条仍停在站点默认的 853x480。
-       这里记录当前视频已处理过的源地址集合：同一条视频会绑定两次（.mwb-video 与其内部的
-       .video-js，play 的捕获阶段各进入一次），切换档位后站点还会再次触发 play；
-       把该视频全部档位的地址都记录进去，也能保留用户或站点之后手动调节的档位，
-       手动降到标清后不应立即切回最高档。
-       如果记录中不包含当前地址，说明切换了视频，重新建立记录。 */
+    /* 按视频源地址记录处理状态，因为站点会复用 .mwb-layer 节点播放下一条视频。
+       同时记录当前视频的全部画质地址，避免用户手动降低画质后又被自动切回最高画质。
+       当前地址不在记录中时，说明已经切换视频，需要重新建立记录。 */
     var root = (host.closest && host.closest('.mwb-layer, .pswp')) || host;
     var vd = root.querySelector ? root.querySelector('video') : null;
     var key = vd ? (vd.currentSrc || vd.src || '') : '';
     var seen = root.__bwQSeen;
     if (seen && seen.indexOf(key) >= 0) return;
     seen = root.__bwQSeen = [key];
+    /* 换源后旧的重试定时器不得再改动新视频 */
+    var run = root.__bwQRun = {};
     var tries = 0;
     (function step() {
+      if (root.__bwQRun !== run) return;
       var player = playerOf(host);
       var ctl = player ? qualityCtl(player) : null;
       var r = ctl ? readQuality(ctl) : {top: null, atTop: false};
-      /* 先把全部档位地址记入记录，再判断是否需要升高，顺序相反时只会记录当前一路。
-         视频一开始就在最高档时记录中只有高档地址，用户手动降到标清后 key 变为
-         低档地址、记录中查不到，会被当成“切换了视频”重新记录，下一拍又切回最高档。 */
+      /* 先记录全部画质地址，再判断是否切换。这样即使用户从最高画质手动降低，
+         新地址也已在记录中，不会被误认为下一条视频。 */
       if (ctl) {
         var list = (ctl.btn.options_ && ctl.btn.options_.qualityList) || [];
         for (var i = 0; i < list.length; i++) {
@@ -366,23 +389,19 @@
       }
       if (r.atTop) return;
       if (!r.top) {                              // 组件树还没建好:再等一拍
-        if (++tries < Q_TRIES) setTimeout(step, Q_EVERY);
+        if (++tries < Q_TRIES && root.__bwQRun === run) setTimeout(step, Q_EVERY);
         return;                                  // 等不到就不管这条片子
       }
       try {
         applyQuality(player, ctl, r.top);
         markQuality(host);
-      } catch (e) { /* ignore */ }
+      } catch (e) { /* 忽略处理失败 */ }
     })();
   }
 
-  /* 画质菜单中“当前档位”的标记。站点只给自己点中的 li 添加 vjs-selected，切换档位后会
-     重建这批 li（类名随之丢失）。实测播放标清时菜单三项都是白色文字，无法看出当前档位；
-     而倍速菜单的选中项带颜色，两处不一致。这里按倍速按钮旁显示的文字（即当前档位）
-     给对应的 li 恢复标记，颜色与倍速菜单一致使用主题蓝（见 theme.js）。
-     只需在两个时机处理：按下落在画质按钮上（菜单即将打开）、本脚本升档之后，
-     菜单只在这两种情况下显示。只写类名与 aria，不改 video.js 的 selected()，
-     因为那会 trigger('select')，站点可能据此再次切换源。 */
+  /* 画质菜单会随站点重建，当前项的选中类可能丢失。
+     打开菜单或自动切换画质后，根据按钮文字恢复选中类和 aria-checked。
+     不调用 video.js 的 selected()，避免再次触发视频源切换。 */
   function markQuality(host) {
     var btn = host.querySelector ? host.querySelector('.mwb-quality-button') : null;
     if (!btn && host.classList && host.classList.contains('mwb-quality-button')) btn = host;
@@ -399,18 +418,12 @@
     }
   }
 
-  /* ---- 倍速：插在站点画质按钮左侧，菜单沿用 video.js 的类名 ----
-     站点的画质按钮是 `.mwb-quality-button`（绝对定位，right:60px、宽 24），弹层是
-     `.vjs-menu > .vjs-menu-content > li.vjs-menu-item`，选中项添加 `vjs-selected`（站点原色为橙，
-     两处菜单的文字颜色都改成主题蓝，见 theme.js）。倍速按钮按相同结构创建（形状、选中态、字号
-     都使用站点自身的 CSS，不另写一份），
-     只在自身节点上用 `bw-speed-open` 标记展开状态：站点的 `.mwb-show-menu` 只对它自己的按钮生效。
-     变速只调用 video.js 现成的 `player.playbackRate()`（拿不到播放器时退回 video.playbackRate），
-     不修改站点的画质组件，也不模拟点击。 */
+  /* 在画质按钮左侧添加倍速菜单，复用 video.js 的类名和站点样式。
+     菜单展开状态使用独立的 bw-speed-open，避免影响站点的画质菜单。
+     倍速通过 player.playbackRate() 设置；无法取得播放器时，直接设置 video.playbackRate。 */
   var RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
-  /* 按钮上：未调整过显示“倍速”（与站点画质按钮同字号同字族），调整过显示当前档位。
-     菜单每一项统一显示档位，“倍速”是控件名称，不对应某一档速度。 */
+  /* 按钮在默认速度下显示“倍速”，调整后显示当前倍速。菜单始终显示具体数值。 */
   function speedLabel(r) {
     return r === 1 ? '倍速' : String(r) + 'x';
   }
@@ -439,16 +452,19 @@
   }
 
   function paintSpeed(el, r) {
+    if (!el) return;
     var box = el.querySelector('.bw-speed-value');
-    if (box) box.textContent = speedLabel(r);
+    var label = speedLabel(r);
+    if (box && box.textContent !== label) box.textContent = label;
     [].forEach.call(el.querySelectorAll('.vjs-menu-item'), function (li) {
       var on = parseFloat(li.getAttribute('data-bw-speed')) === r;
       li.classList.toggle('vjs-selected', on);
-      li.setAttribute('aria-checked', on ? 'true' : 'false');
+      var aria = on ? 'true' : 'false';
+      if (li.getAttribute('aria-checked') !== aria) li.setAttribute('aria-checked', aria);
     });
   }
 
-  /** 在 .bw-speed 节点上创建档位菜单；读写通过传入的 api 完成（播放器路径与看图器路径各一套） */
+  /** 在 .bw-speed 中创建倍速菜单，具体读写由传入的 api 完成 */
   function mountSpeed(el, api) {
     if (el.querySelector('.vjs-menu')) return el;      // 装过了
     el.classList.add('vjs-menu-button', 'vjs-menu-button-popup', 'vjs-control');
@@ -491,7 +507,7 @@
     } catch (e) {
       if (v) v.playbackRate = r;
     }
-    if (v && v.playbackRate !== r) { try { v.playbackRate = r; } catch (e) { /* ignore */ } }
+    if (v && v.playbackRate !== r) { try { v.playbackRate = r; } catch (e) { /* 忽略处理失败 */ } }
     paintSpeed(host.__bwSpeedEl, r);
   }
 
@@ -506,46 +522,45 @@
     bar.insertBefore(el, bar.querySelector('.mwb-quality-button'));
     host.__bwSpeedEl = el;
     paintSpeed(el, speedOf(host));
-    // 点击其它位置时收起。监听绑定在宿主上：这一族播放器浮层铺满整屏，
-    // 绑定在 document 上时，节点被替换后监听会保留旧元素引用。
-    host.addEventListener('pointerdown', function (e) {
-      if (!el.isConnected || !el.classList.contains('bw-speed-open')) return;
-      if (el.contains(e.target)) return;
-      el.classList.remove('bw-speed-open');
-    }, true);
+    // 点击其他位置时收起菜单。宿主只绑定一次，回调内动态读取当前倍速节点。
+    if (!host.__bwSpeedDismissBound) {
+      host.__bwSpeedDismissBound = true;
+      host.addEventListener('pointerdown', function (e) {
+        var cur = host.__bwSpeedEl;
+        if (!cur || !cur.isConnected || !cur.classList.contains('bw-speed-open')) return;
+        if (cur.contains(e.target)) return;
+        cur.classList.remove('bw-speed-open');
+      }, true);
+    }
     return true;
   }
 
-  /* 控制条与画质按钮都是异步创建的，与 raiseQuality 使用同一套重试节奏 */
+  /* 控制条和画质按钮异步创建，使用与 raiseQuality 相同的重试间隔 */
   function ensureSpeed(host) {
+    if (!host || !host.isConnected) return;
     if (host.__bwSpeedEl && host.__bwSpeedEl.isConnected) return;
     if (buildSpeed(host)) { host.__bwSpeedTry = 0; return; }
     host.__bwSpeedTry = host.__bwSpeedTry || 0;
-    if (++host.__bwSpeedTry < Q_TRIES * 2) setTimeout(function () { ensureSpeed(host); }, Q_EVERY);
+    if (++host.__bwSpeedTry < Q_TRIES * 2) {
+      var token = {};
+      host.__bwSpeedToken = token;
+      setTimeout(function () {
+        if (host.__bwSpeedToken === token && host.isConnected) ensureSpeed(host);
+      }, Q_EVERY);
+    }
   }
 
-  /* ---- 看图器中真视频的控件条 ----
-     多视频 / 图文混合的微博，站点使用看图器（.pswp）而不是自己的播放器，该层中只有未包装的
-     <video>：0 个 video-js、0 条控制条，点击画面也无响应。浏览器自带的控件条无法修改样式
-     （位于闭合的 shadow root 内），要统一成站点的样式只能自行搭建。
-     做法是复用 video.js 的类名结构：容器标记为 video-js + vjs-controls-enabled/vjs-has-started/vjs-user-active，
-     子节点使用 vjs-play-control / vjs-mute-control / vjs-current-time / vjs-time-divider /
-     vjs-duration / vjs-progress-control(.vjs-progress-holder > .vjs-load-progress +
-     .vjs-play-progress) / vjs-fullscreen-control。36 高、上透明下 50% 黑的渐变、白字、
-     48 一格、VideoJS 图标字体，都来自站点已加载的 CSS，本脚本只负责定位与行为。
-     每个按钮都要带 vjs-button：图标字号规则是 `.vjs-button > .vjs-icon-placeholder:before`，
-     漏掉后音量按钮会退回 1em（12px），比播放/全屏按钮的 1.8em（21.6px）小一档。
-     live 图与动图不在此列（见下文 clipKind）。 */
-  /* 站点把“点开即循环播放一小段”的两种卡片都渲染成 <video>（live 图 / 动图），
-     它们不应显示播放器控件条。判据统一放在 clip_kind.js（直链标记 livephoto= / gif_mp4，
-     元数据未到之前不推断），这里只查询 BwClip；脚本未注入时按视频处理，与旧行为一致。 */
+  /* 为看图器中的普通视频创建控制条。
+     看图器使用未包装的 <video>，浏览器原生控件又无法复用站点样式，因此这里按照
+     video.js 的类名结构创建播放、静音、时间、进度、倍速和全屏控件。
+     样式由站点已有 CSS 提供，本脚本只处理位置和行为。live 图和动图不创建控制条。 */
+  /* 媒体类型统一由 clip_kind.js 判断。脚本未注入时按普通视频处理。 */
   function clipKind(v) {
     return window.BwClip && window.BwClip.kindOf ? window.BwClip.kindOf(v) : 'video';
   }
 
-  /* 横滑 seek 需要满足两点：视频有正时长（可以 seek），且分类为“真视频”。
-     看图器中 live 图/动图横滑要留给站点翻页。旧实现用 duration<10s 推断循环短片，
-     会把 10 秒内的真视频也排除，现在改为查询同一套标记。 */
+  /* 只有时长有效的普通视频可以调整进度。
+     看图器中的 live 图和动图保留横滑翻页，不按视频时长推断类型。 */
   function canSeek(video, gallery) {
     if (!video || !isFinite(video.duration) || video.duration <= 0) return false;
     return !gallery || clipKind(video) === 'video';
@@ -559,8 +574,8 @@
     return p;
   }
 
-  /* 当前页的真视频：矩形位于视口内，且分类为 video。
-     分类未知（直链未到/元数据未到）时也不创建控件条，避免动图先出现控件条再收回。 */
+  /* 只处理视口内且已确认是普通视频的元素。
+     媒体类型尚未确定时不创建控制条，避免动图短暂显示控件。 */
   function galVideo(p) {
     var vs = p.querySelectorAll('video');
     for (var i = 0; i < vs.length; i++) {
@@ -572,8 +587,8 @@
     return null;
   }
 
-  /* 当前控件条。旧的“每创建一个条各挂一套 window/document 监听”会在图库重建后
-     累积，且闭包一直引用旧控件条；改为全局只挂一套，通过 galCur 转发到当前条。 */
+  /* 全局只注册一套看图器事件监听，再通过 galCur 转发给当前控制条，
+     避免图库重建后累积监听和旧节点引用。 */
   var galCur = null;
 
   function watchGalleryGlobals() {
@@ -614,9 +629,8 @@
             '<span class="vjs-icon-placeholder"></span><span class="vjs-control-text">全屏</span></button>' +
         '</div>';
       p.appendChild(bar);
-      /* 站点给 :fullscreen 内的 .video-js 写了占满整屏的规则（其视频页需要铺满），
-         同为 !important 时优先级更高，只有内联 !important 可以覆盖。
-         不覆盖时全屏下该控件条会被拉成整屏高，拦截画面上的所有点击。 */
+      /* 站点会为全屏 .video-js 设置铺满屏幕的样式。
+         使用内联 !important 覆盖这些规则，防止控制条占满全屏并拦截点击。 */
       bar.style.setProperty('height', '36px', 'important');
       bar.style.setProperty('top', 'auto', 'important');
       wireGalBar(p, bar);
@@ -627,27 +641,57 @@
 
   function wireGalBar(p, bar) {
     var cur = null;
+    var pb = bar.querySelector('.vjs-play-control');
+    var muteBtn = bar.querySelector('.vjs-mute-control');
+    var fsBtn = bar.querySelector('.vjs-fullscreen-control');
+    var curTimeEl = bar.querySelector('.vjs-current-time-display');
+    var durEl = bar.querySelector('.vjs-duration-display');
+    var pl = bar.querySelector('.vjs-play-progress');
+    var ld = bar.querySelector('.vjs-load-progress');
     function v() { return cur; }
+    function putTime(el, text) {
+      if (!el) return;
+      var n = el.firstChild;
+      if (n && n.nodeType === 3) {
+        if (n.nodeValue !== text) n.nodeValue = text;
+      } else if (el.textContent !== text) {
+        el.textContent = text;
+      }
+    }
+    function onTime() { paint(); }
+    function onState() { state(); }
+    function unbindVideo(vid) {
+      if (!vid) return;
+      try {
+        vid.removeEventListener('timeupdate', onTime);
+        vid.removeEventListener('durationchange', onTime);
+        vid.removeEventListener('progress', onTime);
+        vid.removeEventListener('ratechange', onTime);
+        vid.removeEventListener('play', onState);
+        vid.removeEventListener('pause', onState);
+        vid.removeEventListener('ended', onState);
+        vid.removeEventListener('volumechange', onState);
+      } catch (e) { /* 忽略处理失败 */ }
+    }
     bar.__bind = function (vid) {
       if (cur === vid) return;
+      unbindVideo(cur);
       cur = vid;
       wake();
-      /* 切换到下一段视频时再应用一次该层记录的倍速：预加载的视频可能早已元数据就绪，
-         不会再次触发 loadedmetadata，如果只做“切换绑定”，它仍是 1×。 */
+      /* 切换到预加载的视频时，重新应用当前看图器记录的倍速。
+         这些视频可能不会再次触发 loadedmetadata。 */
       if (vid && typeof window.__bwSpeedPref === 'number' && vid.playbackRate !== window.__bwSpeedPref) {
-        try { vid.playbackRate = window.__bwSpeedPref; } catch (e) { /* ignore */ }
+        try { vid.playbackRate = window.__bwSpeedPref; } catch (e) { /* 忽略处理失败 */ }
       }
-      if (!vid || vid.__bwGalBound) return;
-      vid.__bwGalBound = true;
-      var once = function (fn) { return function () { if (cur === vid) fn(); }; };
-      vid.addEventListener('timeupdate', once(paint));
-      vid.addEventListener('durationchange', once(paint));
-      vid.addEventListener('progress', once(paint));
-      vid.addEventListener('ratechange', once(paint));
-      vid.addEventListener('play', once(state));
-      vid.addEventListener('pause', once(state));
-      vid.addEventListener('ended', once(state));
-      vid.addEventListener('volumechange', once(state));
+      if (!vid) return;
+      vid.addEventListener('timeupdate', onTime);
+      vid.addEventListener('durationchange', onTime);
+      vid.addEventListener('progress', onTime);
+      vid.addEventListener('ratechange', onTime);
+      vid.addEventListener('play', onState);
+      vid.addEventListener('pause', onState);
+      vid.addEventListener('ended', onState);
+      vid.addEventListener('volumechange', onState);
     };
     function state() {
       var x = v();
@@ -657,15 +701,11 @@
       bar.classList.toggle('vjs-ended', !!x.ended);
       // 站点控件条在暂停时保持显示（其规则依赖 vjs-playing），暂停时恢复控件条显示
       if (x.paused) wake();
-      /* 播放/暂停图标取决于**按钮上**的 vjs-playing（video.js 的选择器是
-         `.video-js .vjs-play-control.vjs-playing .vjs-icon-placeholder:before`），
-         只挂在容器上会一直显示“▶”。 */
-      var pb = bar.querySelector('.vjs-play-control');
+      // 播放按钮使用自身的 vjs-playing 类切换图标
       if (pb) pb.classList.toggle('vjs-playing', !x.paused);
-      var m = bar.querySelector('.vjs-mute-control');
-      if (m) {
-        m.classList.toggle('vjs-vol-0', !!x.muted || x.volume === 0);
-        m.classList.toggle('vjs-vol-3', !(x.muted || x.volume === 0));
+      if (muteBtn) {
+        muteBtn.classList.toggle('vjs-vol-0', !!x.muted || x.volume === 0);
+        muteBtn.classList.toggle('vjs-vol-3', !(x.muted || x.volume === 0));
       }
       paint();
     }
@@ -673,58 +713,56 @@
       var x = v();
       if (!x) return;
       var dur = isFinite(x.duration) ? x.duration : 0;
-      bar.querySelector('.vjs-current-time-display').textContent = fmt(x.currentTime || 0);
-      bar.querySelector('.vjs-duration-display').textContent = fmt(dur);
-      var pl = bar.querySelector('.vjs-play-progress');
-      var ld = bar.querySelector('.vjs-load-progress');
-      pl.style.width = (dur > 0 ? Math.min(100, (x.currentTime || 0) / dur * 100) : 0) + '%';
+      putTime(curTimeEl, fmt(x.currentTime || 0));
+      putTime(durEl, fmt(dur));
+      if (pl) {
+        var pw = (dur > 0 ? Math.min(100, (x.currentTime || 0) / dur * 100) : 0) + '%';
+        if (pl.style.width !== pw) pl.style.width = pw;
+      }
       try {
         if (ld && x.buffered.length && dur > 0) {
-          ld.style.width = Math.min(100, x.buffered.end(x.buffered.length - 1) / dur * 100) + '%';
+          var lw = Math.min(100, x.buffered.end(x.buffered.length - 1) / dur * 100) + '%';
+          if (ld.style.width !== lw) ld.style.width = lw;
         }
-      } catch (e) { /* ignore */ }
+      } catch (e) { /* 忽略处理失败 */ }
       paintSpeed(bar.__speedEl, x.playbackRate || 1);
-      /* 控件条位于**整层看图器的底边**（用户要求的“页面底部”），不随画面下沿移动：
-         竖屏画面通常居中，贴着画面下沿会悬在屏幕中间。
-         左右仍按画面矩形收缩，横屏全屏时控件条只占画面那一段。
-         这三行必须是 important 的内联样式：站点给 :fullscreen 内的 .video-js 写了
-         `width/height:100% !important`（其视频页需要铺满整屏），复用类名的容器也受此规则影响，
-         普通内联样式无法覆盖。实测全屏后控件条被拉成整屏宽，最右侧全屏按钮超出屏幕 66px。 */
+      /* 控制条固定在看图器底边，左右宽度与当前画面对齐。
+         使用内联 !important 覆盖站点的全屏 .video-js 尺寸规则。 */
       var pr = p.getBoundingClientRect(), vr = x.getBoundingClientRect();
-      bar.style.setProperty('left', Math.round(Math.max(0, vr.left - pr.left)) + 'px', 'important');
-      bar.style.setProperty('width', Math.round(Math.min(pr.width, vr.width)) + 'px', 'important');
-      bar.style.setProperty('bottom', Math.round(Math.min(0, pr.bottom - vr.bottom)) + 'px', 'important');
+      var left = Math.round(Math.max(0, vr.left - pr.left)) + 'px';
+      var width = Math.round(Math.min(pr.width, vr.width)) + 'px';
+      var bottom = Math.round(Math.min(0, pr.bottom - vr.bottom)) + 'px';
+      if (bar.style.left !== left) bar.style.setProperty('left', left, 'important');
+      if (bar.style.width !== width) bar.style.setProperty('width', width, 'important');
+      if (bar.style.bottom !== bottom) bar.style.setProperty('bottom', bottom, 'important');
     }
-    bar.querySelector('.vjs-play-control').addEventListener('click', function (e) {
+    if (pb) pb.addEventListener('click', function (e) {
       e.preventDefault(); e.stopPropagation();
       var x = v(); if (!x) return;
-      if (x.ended) { try { x.currentTime = 0; } catch (err) { /* ignore */ } }
-      if (x.paused) { try { x.play(); } catch (err) { /* ignore */ } } else { x.pause(); }
+      if (x.ended) { try { x.currentTime = 0; } catch (err) { /* 忽略处理失败 */ } }
+      if (x.paused) { try { x.play(); } catch (err) { /* 忽略处理失败 */ } } else { x.pause(); }
     });
-    bar.querySelector('.vjs-mute-control').addEventListener('click', function (e) {
+    if (muteBtn) muteBtn.addEventListener('click', function (e) {
       e.preventDefault(); e.stopPropagation();
       var x = v(); if (!x) return;
       x.muted = !x.muted;
       state();
     });
-    bar.querySelector('.vjs-fullscreen-control').addEventListener('click', function (e) {
+    if (fsBtn) fsBtn.addEventListener('click', function (e) {
       e.preventDefault(); e.stopPropagation();
       var fs = document.fullscreenElement || document.webkitFullscreenElement;
       if (fs) {
-        try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch (err) { /* ignore */ }
+        try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch (err) { /* 忽略处理失败 */ }
         return;
       }
-      /* 全屏请求发给整层看图器而不是 <video>：HTML5 全屏只渲染 :fullscreen 子树，
-         只让 video 进入全屏时控件条不在子树中，全屏后没有控件。 */
-      /* 该控件条挂在整层看图器上，不在播放器宿主内，点击不会经过 bind() 中 pushAspect
-         的捕获链，原生侧可能仍保留上一条视频的比例，或者没有记录（默认横屏）。
-         发请求前先按当前视频上报一次，避免竖屏视频被显示为横屏。 */
+      /* 请求整个看图器进入全屏，确保控制条也位于全屏子树中。
+         请求前先上报当前视频宽高比，避免沿用上一条视频的方向。 */
       var gx = v();
       if (gx && gx.videoWidth && window.BwNative && window.BwNative.setVideoAspect) {
         window.BwNative.setVideoAspect(gx.videoWidth, gx.videoHeight);
       }
       var rq = p.requestFullscreen || p.webkitRequestFullscreen || p.webkitRequestFullScreen;
-      try { if (rq) rq.call(p); } catch (err) { /* ignore */ }
+      try { if (rq) rq.call(p); } catch (err) { /* 忽略处理失败 */ }
     });
     bar.__speedEl = mountSpeed(bar.querySelector('.bw-speed'), {
       set: function (r) {
@@ -734,20 +772,16 @@
         paint();
       }
     });
-    /* 进度条拖动统一由文首的全局 pointer 捕获处理（跟手更新进度、时间文本与提示框） */
-    /* 收起倍速菜单：按下位置在控件条之外时收起 */
+    // 进度拖动由全局 pointer 监听统一处理
+    // 点击控制条以外的位置时收起倍速菜单
     p.addEventListener('pointerdown', function (e) {
       var el = bar.__speedEl;
       if (!el || !el.classList.contains('bw-speed-open')) return;
       if (el.contains(e.target)) return;
       el.classList.remove('bw-speed-open');
     }, true);
-    /* ---- 闲置自动隐藏 + 点击画面切换显隐 ----
-       站点控件条依赖 video.js 的 user-active 态：实测约 2s 无活动就添加 vjs-user-inactive，
-       控制条 opacity 变为 0、pointer-events 变为 none（隐藏后不再接收点击）。这里切换同一对类，
-       淡入淡出与隐藏后不拦截点击都由站点已加载的 CSS 实现。
-       “点击画面”在看图器中原本没有处理（未包装的 <video> 点击不响应），因此用于切换显隐；
-       判定依据按下-抬起的位移与时间：横滑翻页、拖动进度、长按倍速都不满足（>12px 或 >350ms）。 */
+    /* 无操作两秒后隐藏控制条，点击画面切换显示状态。
+       拖动进度、横滑翻页和长按倍速不按点击处理；倍速菜单展开时保持控制条可见。 */
     var hideAt = 0;
     function wake() {
       bar.classList.remove('vjs-user-inactive');
@@ -761,7 +795,7 @@
     bar.__idle = function () {
       if (!hideAt || Date.now() < hideAt) return;
       var el = bar.__speedEl;
-      // 菜单展开时不隐藏，同时顺延自动隐藏的计时
+      // 菜单展开时保持控制条可见，并重新计算自动隐藏时间
       if (el && el.classList.contains('bw-speed-open')) { hideAt = Date.now() + 2000; return; }
       sleep();
     };
@@ -780,7 +814,7 @@
       tt = 0;
       if (bar.contains(e.target) || moved > 12 || dur > 350) return;
       var x = v();
-      // 暂停时站点控件条保持显示（其规则依赖 vjs-playing），此时点击画面只恢复控件条显示
+      // 暂停时保持控制条可见，点击画面只负责恢复显示
       if (bar.classList.contains('vjs-user-inactive') || !x || x.paused) wake();
       else sleep();
     }, true);
@@ -806,28 +840,41 @@
     if (bar.__idle) bar.__idle();
   }
 
-  /* 站点的画质菜单只在自身按钮上切换 `.mwb-show-menu`（实测添加 display:block、移除 display:none），
-     点击画面、进度条或其它位置都不收起，菜单会一直显示在屏幕上，需要再点一次画质按钮才收起。
-     这里补充“点击空白处收起”：按下位置在按钮之外时移除该类。按在菜单项上不算“外面”
-     （菜单是按钮的子节点），选择档位仍由站点自身处理。
-     监听绑定在 document 而不是播放器宿主上：该行为与具体播放器无关，且整份脚本有 __bwSeekReady 守卫，
-     一次页面加载只注册一个监听。 */
+  /* 点击画质按钮以外的位置时收起菜单。
+     菜单项位于按钮内部，选择画质仍由站点处理。该监听每份文档只注册一次。 */
+  /* 看图器打开或切换视频后刷新已展开菜单缓存；平时点击页面其它位置不查全页 DOM。 */
+  var openQualBtns = [];
+  function refreshOpenQual() {
+    openQualBtns = [].slice.call(document.querySelectorAll('.mwb-quality-button.mwb-show-menu'));
+  }
+
   document.addEventListener('pointerdown', function (e) {
-    var open = document.querySelectorAll('.mwb-quality-button.mwb-show-menu');
-    for (var i = 0; i < open.length; i++) {
-      if (open[i].contains(e.target)) continue;
-      open[i].classList.remove('mwb-show-menu');
+    if (!openQualBtns.length) return;
+    for (var i = openQualBtns.length - 1; i >= 0; i--) {
+      var b = openQualBtns[i];
+      if (!b || !b.isConnected || !b.classList.contains('mwb-show-menu')) {
+        openQualBtns.splice(i, 1);
+        continue;
+      }
+      if (!b.contains(e.target)) {
+        b.classList.remove('mwb-show-menu');
+        openQualBtns.splice(i, 1);
+      }
     }
   }, true);
+  document.addEventListener('click', function (e) {
+    if (e.target && e.target.closest && e.target.closest('.mwb-quality-button')) {
+      setTimeout(refreshOpenQual, 0);
+    }
+  }, false);
 
   function bind(host) {
     if (host.__bwSeekBound) return;
     host.__bwSeekBound = true;
     var gallery = inGallery(host);
 
-    /* 按下哪个播放器，就把该视频的真实宽高比报给原生：全屏方向按此确定，
-       而 onShowCustomView 时原生侧无法获取视频尺寸（容器树只有 0x0 的 FrameLayout）。
-       loadedmetadata 不冒泡，但捕获阶段会经过宿主，所以两个事件都挂在 host 上。 */
+    /* 按下播放器或读取到视频元数据时，向原生上报真实宽高比，用于确定全屏方向。
+       两个事件都在捕获阶段监听，确保能够经过播放器宿主。 */
     function pushAspect() {
       var v = videoOf(host);
       if (v && v.videoWidth && window.BwNative && window.BwNative.setVideoAspect) {
@@ -836,19 +883,16 @@
     }
     host.addEventListener('pointerdown', pushAspect, true);
     host.addEventListener('loadedmetadata', pushAspect, true);
-    /* play 不冒泡，但捕获阶段会经过宿主。站点自身在换档后也会重新触发 play，
-       raiseQuality 按“这条视频的源地址”去重，换档后的那次只会得到“已在最高档”的结果。 */
+    /* play 不冒泡，因此使用捕获阶段监听。
+       切换画质后站点会再次触发 play，raiseQuality 按视频源地址去重。 */
     host.addEventListener('play', function () { raiseQuality(host); }, true);
-    /* 按下落在画质按钮上表示菜单即将打开，此时把“当前档”标记恢复（捕获阶段，站点打开菜单在之后） */
+    // 打开画质菜单前恢复当前画质的选中标记
     host.addEventListener('pointerdown', function (e) {
       var t = e.target;
       if (t && t.closest && t.closest('.mwb-quality-button')) markQuality(host);
     }, true);
 
-    /* 倍速按钮：控制条创建后才能插入，交给 ensureSpeed 自行重试。
-       切换画质会执行 src()+load()，新元数据到达时播放速率会重置为 1x，因此在
-       loadedmetadata 时重新应用该层记录的倍速（仅在确实不等于记录值时设置，
-       避免与站点自身的 ratechange 处理反复触发）。 */
+    /* 创建倍速按钮后，在切换画质导致播放速率重置时恢复当前倍速。 */
     ensureSpeed(host);
     host.addEventListener('loadedmetadata', function () {
       ensureSpeed(host);
@@ -859,17 +903,30 @@
     }, true);
 
     var startX = 0, startY = 0, startTime = 0, scrubbing = false, video = null;
+    var spp = FULL_SWIPE_SECONDS / 320, hostRect = null, targetT = 0, seekRaf = 0;
+
+    function flushSwipeSeek() {
+      if (seekRaf) { try { caf(seekRaf); } catch (err) { /* 忽略 */ } seekRaf = 0; }
+      if (video && targetT != null) {
+        try {
+          if (Math.abs((video.currentTime || 0) - targetT) > 0.01) video.currentTime = targetT;
+        } catch (err) { /* 忽略处理失败 */ }
+      }
+    }
 
     host.addEventListener('pointerdown', function (e) {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       if (isProgressBar(e.target)) return;
       video = videoOf(host);
-      // 看图器里的 live 图/动图：横滑交给站点翻页（按标记判定，不再按播放时长）
+      // 看图器中的 live 图和动图保留横滑翻页，媒体类型按地址标记判断
       if (!canSeek(video, gallery)) { video = null; return; }
       startX = e.clientX;
       startY = e.clientY;
       startTime = video.currentTime;
       scrubbing = false;
+      spp = secondsPerPx(host);
+      hostRect = host.getBoundingClientRect();
+      targetT = startTime;
     }, true);
 
     host.addEventListener('pointermove', function (e) {
@@ -884,36 +941,37 @@
       e.preventDefault();
       e.stopPropagation();
       var dur = video.duration;
-      var t = startTime + dx * secondsPerPx(host);
-      t = Math.max(0, Math.min(dur - 0.05, t));
-      video.currentTime = t;
-      showHud(host, t, dur);
+      targetT = startTime + dx * spp;
+      targetT = Math.max(0, Math.min(dur - 0.05, targetT));
+      showHud(host, targetT, dur, false, hostRect);
+      if (!seekRaf) {
+        seekRaf = raf(function () {
+          seekRaf = 0;
+          if (scrubbing) flushSwipeSeek();
+        });
+      }
     }, {passive: false, capture: true});
 
     function end() {
+      flushSwipeSeek();
       if (scrubbing) {
-        // 松手后尽快隐藏示意，但保留少量时间让用户看清落点
+        // 松手后短暂保留目标时间，便于确认调整位置
         clearTimeout(hudTimer);
         if (hud) hudTimer = setTimeout(function () { hud.classList.remove('on'); }, 450);
       }
       scrubbing = false;
       video = null;
+      targetT = null;
     }
 
     host.addEventListener('pointerup', end, true);
     host.addEventListener('pointercancel', end, true);
 
-    // 横向手势阻止页面跟随滚动，纵向仍正常滚动
+    // 横向调整进度时阻止页面滚动，纵向手势保持不变
     host.style.touchAction = 'pan-y';
-    /* “点开播放”那一层是铺满整屏的浮层（实测 .mwb-layer 与其内的 .mwb-video 都是
-       0,0,411,840）。在浮层上竖滑时，后面的微博列表也会滚动，这是用户反馈的
-       “视频播放界面上下滑动，背后的微博也会上下滑动”。
-       锁定方式尝试过三种（同一台 WebView、同一条 adb 竖滑、每次都确认手指落点在浮层上）：
-         ① 浮层 touch-action:none → 仍滚动 Δ=330，这种方式在本 WebView 中无效；
-         ② html,body{overflow:hidden} → Δ=0，但 scrollY 会立即从 1588 跳到 0，
-            丢失列表原有位置，不可用；
-         ③ 浮层挂非 passive 的 touchmove + preventDefault → Δ=0 且 scrollY 不变。
-       采用 ③。菜单层例外：条目超出框时它自身需要滚动，这类目标放行。 */
+    /* 视频浮层打开时阻止底层微博列表跟随竖滑。
+       使用非 passive 的 touchmove 监听并调用 preventDefault，保留当前滚动位置。
+       菜单内容超出高度时仍允许菜单自身滚动。 */
     var layer = host.closest ? host.closest('.mwb-layer') : null;
     if (layer && !layer.__bwScrollLock) {
       layer.__bwScrollLock = true;
@@ -927,35 +985,35 @@
   }
 
   function scan() {
-    var hosts = document.querySelectorAll('.video-js, .mwb-video, .video-container');
-    for (var i = 0; i < hosts.length; i++) {
-      if (seekable(hosts[i])) {
-        bind(hosts[i]);
-        // 站点重建控制条（换源、重新打开浮层）后该按钮会被移除，bind 是幂等的，这里补一次
-        if (hosts[i].__bwSeekBound) ensureSpeed(hosts[i]);
+    /* 一次查询同时取出播放器宿主和裸视频元素，避免每轮扫描整份文档两遍。 */
+    var found = document.querySelectorAll('.video-js, .mwb-video, .video-container, video');
+    for (var i = 0; i < found.length; i++) {
+      var el = found[i];
+      if (el.tagName === 'VIDEO') {
+        var selfHost = !!(el.classList && (el.classList.contains('video-js')
+          || el.classList.contains('mwb-video') || el.classList.contains('video-container')));
+        if (!selfHost) {
+          // 宿主内的视频交给宿主处理；未经 video.js 包装的视频直接作为手势宿主
+          if (el.closest && el.closest('.video-js,.mwb-video,.video-container')) continue;
+          if (seekable(el)) bind(el);
+          continue;
+        }
+      }
+      if (seekable(el)) {
+        bind(el);
+        // 站点重建控制条后重新添加倍速按钮；bind 已做过去重
+        if (el.__bwSeekBound) ensureSpeed(el);
       }
     }
-    var vids = document.querySelectorAll('video');
-    for (var j = 0; j < vids.length; j++) {
-      // 没有 video.js 包装的原始 video：自身作为手势宿主
-      if (!vids[j].closest || !vids[j].closest('.video-js,.mwb-video,.video-container')) {
-        if (seekable(vids[j])) bind(vids[j]);
-      }
-    }
-    /* 多视频 / 图文混合的微博，点开使用站点看图器（.pswp）而不是 .mwb-layer 播放器：
-       实测里面是未包装的 <video>、0 个 video-js、0 条控制条，点击画面也不响应，用户反馈的
-       “这种微博的播放页下面没有进度条那一排”即此问题。控件条由 buildGalBar 自行创建
-       （复用 video.js 的类名以应用站点样式），因此这里统一关闭浏览器原生控件：
-       原生控件位于闭合的 shadow root 内无法修改样式，保留会与自建控件条同时显示。
-       live 图与动图既不创建也不启用控件条（它们是循环短片），分辨统一调用 BwClip.kindOf。 */
+    /* 看图器中的视频使用自建控制条，因此关闭浏览器原生控件，避免重复显示。
+       live 图和动图不创建控制条，媒体类型由 BwClip.kindOf 判断。 */
     var groot = liveRoot();
     if (groot) {
       var gal = groot.querySelectorAll('video');
       for (var g = 0; g < gal.length; g++) { if (gal[g].controls) gal[g].controls = false; }
       buildGalBar();
-      /* 翻页通过 transform 实现，不一定触发 MutationObserver，看图器打开时主动安排一次刷新 */
-      setTimeout(schedule, 600);
     }
+    refreshOpenQual();
   }
 
   var timer = null;
@@ -963,12 +1021,41 @@
     if (timer) return;
     timer = setTimeout(function () {
       timer = null;
-      try { scan(); } catch (e) { /* ignore */ }
+      try { scan(); } catch (e) { /* 忽略处理失败 */ }
     }, 300);
+  }
+
+  function relevantEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var tag = el.tagName;
+    if (tag === 'VIDEO') return true;
+    var cls = el.classList;
+    if (cls && (cls.contains('video-js') || cls.contains('mwb-video') || cls.contains('video-container')
+      || cls.contains('mwb-layer') || cls.contains('pswp') || cls.contains('mwb-quality-button')
+      || cls.contains('vjs-control-bar') || cls.contains('pswp__item'))) return true;
+    if (el.querySelector) {
+      try { return !!el.querySelector('video, .video-js, .mwb-video, .video-container, .mwb-layer, .pswp, .vjs-control-bar'); }
+      catch (e) { return false; }
+    }
+    return false;
   }
 
   schedule();
   try {
-    new MutationObserver(schedule).observe(document.documentElement, {childList: true, subtree: true});
-  } catch (e) { /* ignore */ }
+    new MutationObserver(function (records) {
+      for (var i = 0; i < records.length; i++) {
+        var tg = records[i].target;
+        /* 忽略自建控制条、倍速菜单和提示框自身的节点变动，避免互相触发扫描 */
+        if (tg && tg.nodeType === 1 && tg.closest && tg.closest('.bw-gbar, .bw-speed, #bw-scrub')) continue;
+        var added = records[i].addedNodes, removed = records[i].removedNodes, j;
+        for (j = 0; j < added.length; j++) { if (relevantEl(added[j])) { schedule(); return; } }
+        for (j = 0; j < removed.length; j++) { if (relevantEl(removed[j])) { schedule(); return; } }
+      }
+    }).observe(document.documentElement, {childList: true, subtree: true});
+  } catch (e) { /* 忽略处理失败 */ }
+  /* 看图器翻页主要通过 hash / 历史状态与 transform 完成，不产生新增播放器节点 */
+  window.addEventListener('hashchange', schedule, {passive: true});
+  window.addEventListener('popstate', schedule, {passive: true});
+  window.addEventListener('resize', schedule, {passive: true});
+  document.addEventListener('fullscreenchange', schedule, {passive: true});
 })();

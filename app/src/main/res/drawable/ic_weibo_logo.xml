@@ -4,7 +4,7 @@
     android:height="81dp"
     android:viewportWidth="100"
     android:viewportHeight="81">
-    <!-- 源自微博官方 logo(眼 + 信号波),深浅色下均可辨识 -->
+    <!-- 使用微博标志中的眼睛和信号图形，保证深浅色背景下清晰可见 -->
     <group android:translateX="2.5" android:translateY="4.5">
         <path
             android:fillColor="#D62B2A"

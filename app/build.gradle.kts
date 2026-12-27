@@ -6,13 +6,14 @@ plugins {
     id("com.android.application")
 }
 
-/* 版本号:主版本.次版本.修订号[-预发布标识]。
-   正式版不带任何后缀;预发布只允许 alpha / beta / rc 加序号。改版本只改这一行。 */
-val pulseVersion = "1.0.11-alpha.3"
+/* 版本号格式：主版本.次版本.修订号[-预发布类型.序号]。
+   正式版不带后缀，预发布类型只支持 alpha、beta 和 rc。修改版本时只需改这一行。 */
+val pulseVersion = "1.0.11-alpha.4"
 
-/* Android 只认 versionCode 这一个整数,所以把三段号与预发布阶段编进位段:
-   主*1e6 + 次*1e4 + 修订*100 + 预发布槽(alpha/beta/rc 各占 32 格)。
-   正式版占同一修订号的最高槽 99,于是 1.0.1-alpha.1(1000101) 可直接升级到 1.0.1(1000199)。 */
+/* 将版本号转换为 Android 使用的整数 versionCode：
+   主版本 * 1000000 + 次版本 * 10000 + 修订号 * 100 + 发布阶段编号。
+   alpha、beta、rc 各占 32 个编号，正式版使用 99。
+   因此同一修订号的预发布版可以升级到正式版。 */
 fun versionCodeOf(v: String): Int {
     val m = Regex("""^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?$""").matchEntire(v)
         ?: error("版本号格式应为 主.次.修订[-alpha|beta|rc.N],当前为 $v")
@@ -34,13 +35,9 @@ fun versionCodeOf(v: String): Int {
     return major * 1_000_000 + minor * 10_000 + patch * 100 + slot
 }
 
-/* 本地签名:仓库根放一个 keystore.properties(已被 gitignore)就会签 release,
-   没有则产出未签名 APK。文件内容:
-     storeFile=../pulse-release.jks
-     storePassword=…
-     keyAlias=…
-     keyPassword=…
-   密钥文件本身同样不要提交。 */
+/* 仓库根目录存在 keystore.properties 时，使用其中的配置签名 release 包；
+   否则生成未签名 APK。配置项包括 storeFile、storePassword、keyAlias 和 keyPassword。
+   配置文件和密钥文件都不要提交到仓库。 */
 val keystoreProps = Properties().apply {
     val f = rootProject.file("keystore.properties")
     if (f.exists()) f.inputStream().use { load(it) }
@@ -97,28 +94,27 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
 }
 
-/* assemble 完成后把 APK 按 "pulse-<版本>-<变体>.apk" 复制到仓库外的产物目录,
-   默认是与仓库同级的 ../release;-Ppulse.outDir=<路径> 可改。 */
+/* assemble 完成后，将 APK 命名为 pulse-<版本>-<变体>.apk 并复制到产物目录。
+   默认目录是仓库旁的 ../release，可通过 -Ppulse.outDir=<路径> 修改。 */
 val outDir = rootProject.file(findProperty("pulse.outDir") ?: "../release")
 
 androidComponents {
     onVariants { variant ->
         val capitalised = variant.name.replaceFirstChar { it.titlecase(Locale.ROOT) }
-        /* 没配密钥时 release 包是装不上的,直接把这件事写进文件名 */
+        /* 未签名的 release 包无法安装，在文件名中明确标出。 */
         val artifactName =
             if (variant.name == "release" && !releaseSigned) "release-unsigned" else variant.name
         val copy = tasks.register("copy${capitalised}Apk", Copy::class.java) {
             description = "把 ${variant.name} 的 APK 复制到 $outDir"
             group = "build"
-            /* 产物目录里除 APK 还有 output-metadata.json;不过滤的话两者会被
-               rename 成同一个文件名,Gradle 直接报 duplicate */
+            /* 只复制 APK，避免 output-metadata.json 被重命名为同一文件。 */
             include("*.apk")
             from(variant.artifacts.get(SingleArtifact.APK))
             into(outDir)
             rename { "pulse-$pulseVersion-$artifactName.apk" }
         }
-        /* 不能在这里 tasks.named("assembleX"):onVariants 回调跑的时候 AGP 还没建好这些任务,
-           matching + configureEach 是惰性的,任务稍后出现也会挂上 */
+        /* 此时尚未创建 assemble 任务。使用 matching 和 configureEach，
+           等任务创建后再关联复制任务。 */
         val assemble = "assemble$capitalised"
         tasks.matching { it.name == assemble }.configureEach { finalizedBy(copy) }
     }

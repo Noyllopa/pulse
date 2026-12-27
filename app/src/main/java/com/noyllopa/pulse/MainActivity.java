@@ -70,17 +70,12 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
- * m.weibo.cn 的 WebView 套壳。
+ * 在 WebView 中加载微博移动版。
  *
- * 深色模式：应用使用 DayNight 主题与沉浸式系统栏，网页内容使用
- * androidx.webkit 的算法加深，并在深色时注入 assets/dark_fix.js，
- * 为大尺寸透明图片（如微博 logo）添加白色徽章底，避免被反色破坏。
- * 系统栏不再由框架自动避让（部分平板横屏下状态栏为悬浮层），
- * 统一由 configureSystemBars() 以内边距形式让网页避开状态栏/导航栏/键盘。
- * 平板等宽屏设备的布局差异由注入的 theme.js 处理。
+ * 应用使用 DayNight 主题，网页深色样式由 WebView 自动加深和 dark_fix.js 共同处理。
+ * configureSystemBars() 通过内边距避开状态栏、导航栏和键盘，宽屏布局由 theme.js 调整。
  *
- * 所有 http/https 链接一律在应用内打开，自定义协议一律拦截，
- * 登录等流程不会跳转到外部浏览器。
+ * http/https 链接在应用内打开，自定义协议统一拦截，避免跳转到外部浏览器。
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -89,13 +84,12 @@ public class MainActivity extends AppCompatActivity {
     private static final String HOME_URL = "https://m.weibo.cn/";
     private static final String LOGIN_URL = "https://passport.weibo.cn/signin/login";
 
-    /** 消息通道在页面中的对象名，bridge.js 按它把 window.BwNative 的调用转换为上行报文 */
+    /** 页面中的消息对象名，bridge.js 用它转发 window.BwNative 的调用 */
     private static final String BRIDGE_OBJECT = "BwBridge";
     /**
-     * 可调用原生能力的来源。所有 http/https 链接都在应用内打开（见 shouldOverrideUrlLoading），
-     * 因此外部链接也在同一个 WebView 中加载，桥必须只对微博/新浪这一族域名开放，否则第三方页面
-     * 可以清除 Cookie 并跳转登录、向相册写入文件、修改手势排除区。
-     * 通配符不匹配主域名，两种写法都需要列出；host 判据与 nav.js 的注入白名单同一族。
+     * 允许调用原生功能的页面来源。外部链接也在同一个 WebView 中打开，
+     * 因此只向微博和新浪域名开放桥接，防止第三方页面清除 Cookie、保存文件或修改手势区域。
+     * 通配符不包含主域名，所以两种形式都要列出。
      */
     private static final Set<String> BRIDGE_ORIGINS = new HashSet<>(Arrays.asList(
             "https://weibo.cn", "https://*.weibo.cn",
@@ -107,89 +101,71 @@ public class MainActivity extends AppCompatActivity {
                     Pattern.CASE_INSENSITIVE);
 
     /**
-     * 内置广告规则（子资源请求一律拦截，主文档导航不拦截）。
+     * 拦截广告子资源，不拦截主文档。
      *
-     * 正文页会内联一段百度联盟槽位：`<div class="ad-wrap">` + `cpro/ui/cm.js` +
-     * `slotbydup.push({id:'u6731129',container:'_xxxx'})`。实测三层都会发起请求：
-     * `m.weibo.cn/status/baiduad`、`m.weibo.cn/status/banner?position=5`（询问服务端
-     * “这个位置是否投放”）、`cpro.baidustatic.com/cpro/ui/cm.js`（拉取创意）。
-     * 拦截前两个组件后广告组件不会激活，DOM 中只剩一个 0 高的空容器（theme.js 再处理一次）；
-     * 拦截第三个作为保底，防止站点更换配置来源后再次出现。
-     * wn.pos.baidu.com / eclick 等子域都落在对应前缀内，无需单独列出。
+     * /status/baiduad 和 /status/banner 提供广告配置，cpro.baidustatic.com 加载广告内容。
+     * 按域名和路径段精确匹配，避免链接查询参数里出现这些字符串时被误拦截。
      */
-    private static final String[] AD_HOSTS = {
-            "m.weibo.cn/status/baiduad",
-            "m.weibo.cn/status/banner",
-            "cpro.baidustatic.com",
-            "pos.baidu.com",
-            "eclick.baidu.com",
-    };
+    private static final byte[] EMPTY_JSON_BODY = "{}".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] EMPTY_JS_BODY = new byte[0];
 
     private WebView webView;
     private SwipeRefreshLayout swipeRefresh;
-    /** 网页调过来的原生能力入口,两条通道共用同一份实现(见 configureBridge) */
+    /** 页面调用原生功能的入口，两种连接方式共用此实现 */
     private NativeBridge bridge;
-    /** true = 走带来源白名单的消息通道;false = 老 WebView 退回 JS 接口,由 fromPage 自己判来源 */
+    /** true 表示使用带来源白名单的消息通道；false 表示使用旧版 JS 接口，由 fromPage 校验来源 */
     private boolean bridgeViaMessage;
-    /** 网页 nav.js 报上来的分组弹层展开状态,只在展开期间禁掉下拉刷新 */
+    /** 分组弹层展开时禁用下拉刷新 */
     private boolean groupDropOpen = false;
-    /** 站点看图器(.pswp 浮层,不产生历史记录)是否开着 —— 返回键要先关它 */
+    /** 看图器打开时，返回键先关闭看图器 */
     private boolean galleryOpen = false;
-    /** 撰写/转发/讨论这类编辑页:整页不滚文档,下拉刷新要交还手势(见 syncRefreshGesture) */
+    /** 撰写、转发和讨论页不使用文档滚动，下拉手势交给页面处理 */
     private boolean editorOpen = false;
     /**
-     * 表情面板打开时从系统返回手势中排除的矩形（WebView 视图坐标，设备 px）。
-     * 面板左缘距屏幕边只有 ~6dp，起手偏左的右滑会进入手势导航的返回区：
-     * 轻则触发 touchcancel 中断翻页，重则直接触发系统返回退出页面（2026-10-07
-     * 实测 x=20 CSS 起手的右滑导致整页导航返回）。矩形由 nav.js 按面板开合上报
-     * （见 setPanelGesture）；超过 200dp 的排除区域系统会自动忽略，面板位置在限制范围内。
+     * 表情面板需要从系统返回手势中排除的区域，使用 WebView 视图坐标。
+     * 面板靠近屏幕左缘，从该区域开始的右滑容易被系统识别为返回。
+     * nav.js 在面板打开、关闭或位置变化时通过 setPanelGesture 更新此区域。
      */
     private final Rect panelGestureRect = new Rect();
     private boolean panelGesture = false;
     /**
-     * 本次手势是否起于表情面板（是则本次手势不交给下拉刷新处理，见 onCreate 中的
-     * OnTouchListener）。面板里的横滑只要带 6dp 的竖向分量，外层就会截取整个事件序列：
-     * 页面收到 ACTION_CANCEL，站点不会触发 panend，这一半行程没有生效。用户反馈的
-     * “左右滑面板偶尔没反应”即此问题（2026-10-07 实测：dy=40 设备 px 即 cancel=1、
-     * panend=0、页面不翻页）。此前“连续滑动翻不动”那一轮没有测到，是因为对照手势起止 y 相同，
-     * 竖向分量为 0，没有触发这个拦截。按起手点放行，不整块禁用刷新：面板只占屏幕底部一小条。
+     * 当前手势是否从表情面板开始。如果是，本次手势不交给下拉刷新，
+     * 避免外层控件中断面板的横向翻页。手指抬起或取消后恢复。
      */
     private boolean panelYield = false;
     /**
-     * 黑底满屏的两层（站点视频浮层 .mwb-layer / 看图器 .pswp）是否打开。
-     * 打开时系统栏两条区域需要同步改为黑色：网页被 content_holder 的 padding 放在
-     * 状态栏下方，黑屏上方那条区域由原生绘制，不修改会显示一条页面底色（实测深色 17 在 0 上、
-     * 浅色 241 在 0 上）。由 nav.js 按这两层的开合上报（见 setMediaBars）。
+     * 视频浮层或看图器是否打开。打开时将系统栏区域改为黑色，
+     * 避免系统栏与全屏内容之间出现其他颜色。状态由 nav.js 通过 setMediaBars 上报。
      */
     private boolean mediaBars = false;
     private ProgressBar progressBar;
     private View errorView;
     private ValueCallback<Uri[]> filePathCallback;
-    private String darkFixJs;
-    private String bridgeJs;
-    private String clipJs;
-    private String seekJs;
-    private String mediaJs;
-    private String themeJs;
-    private String navJs;
+    private volatile String pageBundleLight;
+    private volatile String pageBundleDark;
+    private final Object bundleLock = new Object();
+    private int scriptTokenSeq;
+    private int currentScriptToken;
     private FrameLayout fullscreenContainer;
     private WebChromeClient.CustomViewCallback fullscreenCallback;
-    // 进入全屏前应用指定的方向，退出时按它恢复（不固定写为 UNSPECIFIED，避免覆盖以后可能添加的锁定）
+    // 进入全屏前保存屏幕方向，退出时恢复
     private int preFullscreenOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
-    // 最近一次按到的视频的真实宽高比，全屏方向按此确定（见 NativeBridge#setVideoAspect）
+    // 最近操作的视频宽高，用于确定全屏方向
     private int lastVideoW;
     private int lastVideoH;
     private long lastVideoAt;
     private boolean loginSkipped;
     /**
-     * 会话失效后的纠正分两个阶段：第一阶段只导航到登录页、保留 Cookie，让 passport 用 SSO
-     * 尝试续登（SSO 仍有效时用户无需重新输入密码）；如果被 302 返回首页，说明本地只剩访客会话，
-     * 第二阶段清除全部 Cookie 后再进入。两个阶段都尝试过仍回到首页时不再自动跳转，避免循环。
+     * 登录失效后分两步处理：先保留 Cookie 并打开登录页，尝试通过 SSO 恢复会话；
+     * 如果登录页被重定向回首页，再清除 Cookie 并重新打开登录页。
+     * 两步都失败后停止自动跳转，避免反复重定向。
      */
     private boolean loginSoftTried;
     private boolean loginHardTried;
-    /** 这一次登录页是由应用主动进入的：首帧先让 passport 完成 SSO，不根据本地 Cookie 弹回首页 */
+    /** 主动打开登录页时，先完成 SSO，不根据已有 Cookie 立即返回首页 */
     private boolean loginEntry;
+    /** 登录流程已进入过登录页，避免刚发起 loadUrl 时被旧页面的历史回调提前清掉 loginEntry */
+    private boolean loginLeftEntry;
 
     // Activity 重建时需要保留的登录状态，键名加前缀，避免与 WebView.saveState 自身的键冲突
     private static final String STATE_LOGIN_SKIPPED = "bw:loginSkipped";
@@ -206,8 +182,7 @@ public class MainActivity extends AppCompatActivity {
                 }
                 Uri[] uris = pickedUris(result.getResultCode(), result.getData());
                 if (uris == null) {
-                    // 取消时返回 null，符合文档语义“未发生任何操作”。
-                    // 返回空数组会被站点当成“选择了 0 张图片”，撰写页因此提示“图片选择失败”。
+                    // 取消选图时必须返回 null，空数组会被站点视为选择了 0 张图片
                     callback.onReceiveValue(null);
                     return;
                 }
@@ -216,10 +191,7 @@ public class MainActivity extends AppCompatActivity {
 
     /**
      * 自行解析选图结果，不调用 {@code FileChooserParams.parseResult}。
-     *
-     * 实测（系统媒体选择器）：结果为 RESULT_OK，但 URI 只存在于 ClipData 中，
-     * {@code Intent.getData()} 为 null，这种情况下 parseResult 返回 0 个文件，
-     * 网页 input.files 为空，撰写页没有预览。自行收集 ClipData 后，单张、三张都正常。
+     * 部分系统选择器只把 URI 放在 ClipData 中，因此同时检查 ClipData 和 Intent.getData()。
      */
     private static Uri[] pickedUris(int resultCode, Intent data) {
         if (resultCode != RESULT_OK || data == null) {
@@ -265,12 +237,10 @@ public class MainActivity extends AppCompatActivity {
     private static final int MENU_COPY_URL = 2;
 
     /**
-     * 长按图片的菜单项。
+     * 提供长按图片菜单。
      *
-     * WebView 不像 Chrome 那样自带“下载图片”菜单，{@code onCreateContextMenu}
-     * 需要应用自行实现，只调用 {@code registerForContextMenu} 时菜单为空。
-     * 这里使用平台现成的命中测试（{@link WebView#getHitTestResult()}）获取图片直链，
-     * 不经过网页脚本，也不新增 JS 桥。
+     * 使用 WebView 的命中测试结果获取图片地址，不经过页面脚本。
+     * 只在看图器中提供保存和复制地址，避免信息流中的长按被误认为保存操作。
      */
     @Override
     public void onCreateContextMenu(ContextMenu menu, View v,
@@ -279,12 +249,8 @@ public class MainActivity extends AppCompatActivity {
         if (v != webView) {
             return;
         }
-        /**
-         * 缩略图状态（不在全屏看图中）长按一律不提供下载菜单：信息流卡片上的图片/视频/live 图
-         * 长按用途是“放大查看/重播/倍速”，弹出“保存”菜单会把误触当作确认；而且视频与
-         * live 图在卡片中就是一个 <video>，命中测试无法获取直链，菜单只能保存封面。
-         * 只有看图浮层中（galleryOpen 由 nav.js 上报）才保留该菜单，此时用户意图是保存。
-         */
+        /* 信息流中的长按用于查看、重播或调整倍速，不提供保存菜单。
+           只有看图器中才显示保存和复制地址，避免误触，也避免把视频封面当成媒体文件保存。 */
         if (!galleryOpen) {
             return;
         }
@@ -323,11 +289,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 看图器中长按 live 图：显示菜单，不直接保存。
-     *
-     * live 图是一个 &lt;video&gt;，WebView 的命中测试无法提供可用类型
-     * （IMAGE_TYPE 获取不到播放直链），因此直链由 media_save.js 上报；
-     * 菜单项与图片长按菜单使用同一组文字（下载 / 复制地址）。
+     * 在看图器中长按 live 图时显示保存菜单。
+     * WebView 无法从 <video> 的命中结果中取得播放地址，因此由 media_save.js 上报。
      */
     private void showMediaMenu(String url) {
         CharSequence[] items = {getString(R.string.menu_save_media), getString(R.string.menu_copy_image_url)};
@@ -367,16 +330,14 @@ public class MainActivity extends AppCompatActivity {
 
         findViewById(R.id.btn_retry).setOnClickListener(v -> reloadPage());
 
-        /* 长按图片需要支持“下载图片”。WebView 的上下文菜单（下载图片 / 复制图片地址 / 打开图片）
-           默认无效：View.showContextMenu() 在未注册菜单时直接返回 false，
-           因此长按图片没有任何反应。注册后 Chromium 会按命中类型（HIT_TEST 的
-           SRC_IMAGE_ANCHOR_TYPE / IMAGE_ANCHOR_TYPE）自动填充菜单项，不另写一套长按逻辑。 */
+        /* 注册 WebView 的上下文菜单，使长按图片可以显示保存和复制地址等操作。 */
         registerForContextMenu(webView);
 
         configureSystemBars();
         configureWebView();
         configureClients();
         configureBackNavigation();
+        warmPageBundles();
 
         if (savedInstanceState != null) {
             loginSkipped = savedInstanceState.getBoolean(STATE_LOGIN_SKIPPED);
@@ -388,8 +349,8 @@ public class MainActivity extends AppCompatActivity {
                 if (isLoggedIn()) {
                     webView.loadUrl(HOME_URL);
                 } else {
-                    // 未登录：直接进入登录界面。首屏已位于登录页，第一档计为已使用；
-                    // 若被 302 返回首页，下一次自动纠正直接执行“清除 Cookie”阶段
+                    // 未登录时打开登录页，并记录已尝试保留 Cookie 登录
+                    // 如果登录页重定向回首页，下一次直接清除 Cookie
                     loginSoftTried = true;
                     enterLoginPage();
                 }
@@ -397,8 +358,8 @@ public class MainActivity extends AppCompatActivity {
         } else if (isLoggedIn()) {
             webView.loadUrl(HOME_URL);
         } else {
-            // 未登录：直接进入登录界面。首屏已位于登录页，软档计为已使用；
-            // 若被 302 返回首页，下一次自动纠正直接执行“清除 Cookie”阶段
+            // 未登录时打开登录页，并记录已尝试保留 Cookie 登录
+            // 如果登录页重定向回首页，下一次直接清除 Cookie
             loginSoftTried = true;
             enterLoginPage();
         }
@@ -410,9 +371,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 自行按系统栏内边距避让：部分设备（尤其平板横屏）状态栏为悬浮层，
-     * 框架不会把网页内容下移，导致顶栏 logo 与状态栏重叠。
-     * 键盘弹出时同样通过底部内边距收缩 WebView，实现 adjustResize 的效果。
+     * 根据系统栏和键盘占用的空间设置内边距，避免网页内容与状态栏、导航栏或键盘重叠。
      */
     private void configureSystemBars() {
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
@@ -427,8 +386,9 @@ public class MainActivity extends AppCompatActivity {
         updateBarAppearance();
     }
 
-    /** 系统栏图标深浅跟随应用主题（状态栏透明后只能通过 appearance 控制）；
-     *  黑底两层打开时整条区域为黑色，图标一律改为浅色，见 applyMediaBars */
+    /**
+     * 系统栏图标颜色跟随应用主题。视频浮层或看图器打开时，系统栏使用黑色背景和浅色图标。
+     */
     private void updateBarAppearance() {
         WindowInsetsControllerCompat controller =
                 WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
@@ -437,10 +397,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 将系统栏两条区域改为黑色（视频层/看图器打开时）或恢复为页面底色。
-     * 两处都要设置：API 35 起窗口自身的 statusBarColor 对 edge-to-edge 应用不再生效，
-     * 实际显示的是布局根 View 的背景（它位于 content_holder 让出的 padding 下方）；
-     * 而 API 29~34 上窗口设置的仍会覆盖在上面，所以两处一起修改，避免只在部分设备上有效。
+     * 视频浮层或看图器打开时，将系统栏区域改为黑色；关闭后恢复页面背景色。
+     * 同时修改根视图和窗口颜色，兼容不同 Android 版本的系统栏绘制方式。
      */
     private void applyMediaBars(boolean on) {
         if (mediaBars == on) {
@@ -459,28 +417,24 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 私信会话页的滚动条不在文档上：实测 /message/chat 的 document 为
-     * scrollHeight 858 / clientHeight 838（基本不滚动），真正的历史列表在内部容器
-     * div.main-wrap（overflow-y:scroll、1270/658）。而 SwipeRefreshLayout 的
-     * canChildScrollUp 使用 webView.canScrollVertically(-1)，只检查文档位置，
-     * 这类页面始终判定为“已在顶部”，因此每次下拉都被刷新手势拦截，聊天记录无法滚动
-     * （实测一次系统级下拉直接触发了 reload）。会话页的“刷新”本身也没有语义
-     * （新消息会自行推送），因此该路由关闭下拉刷新，离开时恢复。
+     * 私信会话页使用内部容器滚动，WebView 文档本身基本不滚动。
+     * 该页面禁用下拉刷新，避免下拉手势被外层刷新控件拦截。
      */
     private static boolean isInnerScrollerPage(String url) {
-        return url != null && url.contains("/message/chat");
+        if (url == null) {
+            return false;
+        }
+        Uri uri = Uri.parse(url);
+        return isWeiboHttpUri(uri) && pathHasPrefix(uri.getPath(), "/message/chat");
     }
 
     /**
-     * 首页分组下拉展开期间也要让出该手势：弹层是 position:fixed 的内部滚动列表，文档始终
-     * 位于 y=0，因此 canChildScrollUp 恒为「已在顶部」。用户在弹层中向上翻回列表头时手指
-     * 实际向下拖动，正好触发下拉刷新（实测手势被拦截、弹层无法滚回，还触发了 reload）。
-     * 两个条件需同时判断：离开弹层时不能把 /message/chat 那条规则一并解除。
+     * 根据页面和弹层状态决定是否启用下拉刷新。
+     * 私信会话、分组弹层、看图器和编辑页使用内部滚动或拖动手势，
+     * 从表情面板开始的手势也交给页面处理。
      */
     private void syncRefreshGesture() {
-        // 看图浮层打开时同样禁用下拉刷新：它覆盖整屏，向下拖动是在拖动图片，不是刷新
-        // 编辑页（/compose 及其转发/讨论变体）同理：文档不滚动，滚动的是卡片自身
-        // panelYield：本次手势起于表情面板，本次交由页面处理（见 onCreate 的 OnTouchListener）
+        // 看图器、编辑页和表情面板的手势由页面处理，不触发下拉刷新
         swipeRefresh.setEnabled(!isInnerScrollerPage(webView.getUrl()) && !isEditorPage(webView.getUrl())
                 && !groupDropOpen && !galleryOpen && !editorOpen && !panelYield);
     }
@@ -491,11 +445,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 起手落在表情面板内的手势，不交给下拉刷新处理（见 panelYield）。
-     * 监听挂在 **WebView** 上而不是外层容器上：ViewGroup 在子视图消费 ACTION_DOWN 时
-     * 不会经过 View.dispatchTouchEvent，挂在 SwipeRefreshLayout 上的监听收不到这一帧
-     * （实测挂上后 DOWN 一次都没有进入）。WebView 本身不设置 OnTouchListener，这里只做
-     * 观察不拦截（返回 false），坐标与 panelGestureRect 处于同一坐标系，无需换算。
+     * 监听 WebView 上的触摸起点。手势从表情面板开始时，本次不启用下拉刷新；
+     * 只观察事件，不拦截页面操作。
      */
     @SuppressLint("ClickableViewAccessibility")
     private void yieldRefreshToPanelGesture() {
@@ -524,13 +475,34 @@ public class MainActivity extends AppCompatActivity {
 
     /** 撰写页整页为 .m-main 这类固定列布局，文档始终位于 y=0，下拉手势必然触发刷新 */
     private static boolean isEditorPage(String url) {
-        return url != null && url.contains("/compose");
+        if (url == null) {
+            return false;
+        }
+        Uri uri = Uri.parse(url);
+        return isWeiboHttpUri(uri) && pathHasPrefix(uri.getPath(), "/compose");
+    }
+
+    private static boolean isWeiboHttpUri(Uri uri) {
+        if (uri == null) {
+            return false;
+        }
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        return ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                && host != null && BRIDGE_HOST.matcher(host).matches();
+    }
+
+    private static boolean pathHasPrefix(String path, String prefix) {
+        return path != null && (path.equals(prefix) || path.startsWith(prefix + "/"));
+    }
+
+    private static boolean isSubdomainOrSelf(String host, String domain) {
+        return host.equals(domain) || host.endsWith("." + domain);
     }
 
     /**
-     * 通过会话 Cookie 判断微博登录态。只认 SUB：MLOGIN 更接近页面标记，有效时间比会话长，
-     * 只有 MLOGIN=1 时首屏会先进入首页、再由 /api/config 纠正，多一次闪动；
-     * 访客 SUB 也可能满足长度条件，因此服务端口径仍以 /api/config 为准。
+     * 根据会话 Cookie 初步判断登录状态。SUB 用于本地判断，
+     * 最终登录状态仍以页面查询 /api/config 的服务端结果为准。
      */
     private boolean isLoggedIn() {
         String cookie = CookieManager.getInstance().getCookie("https://m.weibo.cn/");
@@ -547,18 +519,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 保底处理：本地 Cookie 判定为已登录、但服务端会话实际已失效时，
-     * 由页面脚本查询 /api/config 后回调，本次会话内纠正到登录页
-     * （用户按返回键跳过后不再强制）。
-     *
-     * 第一阶段不清除 Cookie：passport 可以使用残留的 SSO 会话直接续登，
-     * 用户无需重新输入账号密码；只有登录页被 302 返回首页（本地只剩访客会话、
-     * 登录界面无法停留）时，才执行第二阶段清除全部 Cookie 后重新进入。
-     * 两个阶段都尝试过仍回到首页时不再自动跳转，下一次由用户主动点击“我的”触发。
+     * 服务端会话失效后打开登录页。
+     * 先保留 Cookie 尝试 SSO；如果仍返回首页，再清除 Cookie。
+     * 用户已跳过登录或两步都失败时，不再自动跳转。
      */
     private void redirectToLogin() {
-        // loginEntry：登录页已经推送（或正在跳转），避免同一流程中的第二次回调
-        // 跳过软档直接清除 Cookie
+        // 避免同一登录流程重复处理；已尝试保留 Cookie 登录时，下一步清除 Cookie
         if (loginSkipped || loginEntry || isOnLoginPage()) {
             return;
         }
@@ -575,9 +541,10 @@ public class MainActivity extends AppCompatActivity {
                 ignored -> runOnUiThread(this::enterLoginPage));
     }
 
-    /** 主动进入登录页：记录本次操作，首帧不被 onPageFinished 的 Cookie 自动纠正逻辑弹回首页 */
+    /** 主动打开登录页时，等待 SSO 完成，不根据已有 Cookie 立即返回首页 */
     private void enterLoginPage() {
         loginEntry = true;
+        loginLeftEntry = false;
         webView.loadUrl(LOGIN_URL);
     }
 
@@ -628,16 +595,34 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private static boolean isAdUrl(String url) {
-        String u = url.toLowerCase(Locale.ROOT);
-        for (String ad : AD_HOSTS) {
-            if (u.contains(ad)) {
-                return true;
-            }
+        if (url == null) {
+            return false;
         }
-        return false;
+        Uri uri = Uri.parse(url);
+        String scheme = uri.getScheme();
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+            return false;
+        }
+        String host = uri.getHost();
+        if (host == null) {
+            return false;
+        }
+        host = host.toLowerCase(Locale.ROOT);
+        String path = uri.getPath();
+        if ("m.weibo.cn".equals(host)) {
+            return pathHasPrefix(path, "/status/baiduad") || pathHasPrefix(path, "/status/banner");
+        }
+        return isSubdomainOrSelf(host, "cpro.baidustatic.com")
+                || isSubdomainOrSelf(host, "pos.baidu.com")
+                || isSubdomainOrSelf(host, "eclick.baidu.com");
     }
 
-    /** 使用系统 DownloadManager 将网页文件保存到公共目录（相册 / 下载） */
+    private static boolean isAdJson(String url) {
+        String path = url == null ? null : Uri.parse(url).getPath();
+        return path != null && path.startsWith("/status/");
+    }
+
+    /** 将文件保存到公共相册或下载目录 */
     private void saveWithDownloadManager(String url, String contentDisposition, String mimeType) {
         // DownloadManager 只接受 http/https，blob:、content:、file: 会在构造时直接抛出异常
         if (TextUtils.isEmpty(url) || !URLUtil.isNetworkUrl(url)) {
@@ -722,13 +707,9 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 页面调用原生的通道。
-     *
-     * {@code addJavascriptInterface} 把对象暴露给**所有框架、所有来源**：外部链接也在
-     * 同一个 WebView 中打开，那个页面同样可以调用 requestLogin（清除 Cookie）、mediaMenu（向相册写
-     * 文件）、setPanelGesture（修改系统手势排除区）。因此优先使用 AndroidX 的消息通道，
-     * 它按来源白名单注入对象，每条消息都携带来源与是否主框架。
-     * 旧 WebView 不支持该特性时退回 JS 接口，由 {@link #fromPage} 按主框架当前 URL 补充校验。
+     * 配置页面调用原生的通道。
+     * 优先使用 AndroidX 消息通道，按来源白名单注入对象，并校验消息来源和主框架。
+     * 旧 WebView 不支持时退回 JS 接口，再由 {@link #fromPage} 校验主框架 URL。
      */
     private void configureBridge() {
         bridge = new NativeBridge();
@@ -783,9 +764,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 页面调用的动作统一在这里校验。消息通道已在监听器中校验来源与主框架，
-     * 退回 JS 接口的旧 WebView 只能按主框架当前 URL 判断。getUrl 必须在 UI 线程读取，
-     * 因此校验放在 runOnUiThread 中，而不是桥方法入口（入口位于 JavaBridge 线程）。
+     * 统一校验页面调用。消息通道已校验来源和主框架；旧版 JS 接口按主框架 URL 判断。
+     * getUrl 必须在 UI 线程读取，因此校验放在 runOnUiThread 中。
      */
     private void fromPage(Runnable action) {
         runOnUiThread(() -> {
@@ -812,23 +792,31 @@ public class MainActivity extends AppCompatActivity {
                 errorView.setVisibility(View.GONE);
                 progressBar.setVisibility(View.VISIBLE);
                 progressBar.setProgress(5);
+                // 整页跳转后页面侧的开合状态丢失，原生侧同步恢复默认状态，避免标记卡住后返回键失效
+                galleryOpen = false;
+                groupDropOpen = false;
+                editorOpen = false;
+                panelGesture = false;
+                panelYield = false;
+                applyPanelGesture();
                 syncRefreshGesture();
-                // 整页重载后页面侧的开合状态丢失，原生侧也需要恢复默认状态
                 applyMediaBars(false);
+                currentScriptToken = ++scriptTokenSeq;
                 injectPageScripts(view);
             }
 
             /**
-             * 站点是 Vue SPA,路由跳转走 pushState,不会触发 onPageStarted/Finished,
-             * 进/出私信会话页时要在这里同步下拉刷新的开关
+             * 站点通过 pushState 切换路由时不会触发 onPageStarted 或 onPageFinished，
+             * 因此在这里同步私信会话和编辑页的下拉刷新状态。
              */
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
                 super.doUpdateVisitedHistory(view, url, isReload);
-                // 登录流程结束、返回站内页面：下一次进入登录页时，首帧自动纠正照常生效。
-                // 刚登录得到的 Cookie 先写入磁盘，不等下一次 onPause
-                if (url != null && url.contains("m.weibo.cn")) {
-                    if (loginEntry) {
+                // 登录页跳转可能携带包含 m.weibo.cn 的回跳参数，只有离开登录域回到主站后才结束等待
+                if (loginEntry) {
+                    if (isLoginUrl(url)) {
+                        loginLeftEntry = true;
+                    } else if (loginLeftEntry && isLoginFlowReturnUrl(url)) {
                         loginEntry = false;
                         CookieManager.getInstance().flush();
                     }
@@ -838,9 +826,8 @@ public class MainActivity extends AppCompatActivity {
             }
 
             /**
-             * 从正文页返回首页后补几次视图重绘。网页切换路由是同一文档内的 DOM 替换，
-             * WebView 有时会保留上一页画面的一部分，直到下一次触摸滚动才重新绘制；
-             * 这里只触发重绘，不改网页状态和滚动位置。
+             * 从正文页返回首页后补几次重绘，避免 WebView 保留上一页的部分画面。
+             * 这里只触发重绘，不修改网页状态和滚动位置。
              */
             private void repaintHomeView() {
                 if (webView == null) return;
@@ -862,19 +849,19 @@ public class MainActivity extends AppCompatActivity {
             }
 
             /**
-             * 广告请求按 AD_HOSTS 拦截，其余返回 null 交给 WebView 自行处理
-             * （网络栈、HTTP 缓存、Range 请求都不受影响）。
-             * 被拦截的两条 /status/* 是站点自身的 JSON 接口，返回空 JSON 而不是 404：
-             * 站点回调会读取返回体，返回空数据比报错更合适。
+             * 按域名与路径段拦截广告请求，其他请求交给 WebView 处理。
+             * 站点自身的 /status/* 广告接口返回空 JSON，避免回调因 404 进入错误处理。
              */
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view,
                                                               WebResourceRequest request) {
-                if (!request.isForMainFrame() && isAdUrl(request.getUrl().toString())) {
-                    boolean json = request.getUrl().toString().contains("/status/");
-                    return new WebResourceResponse(json ? "application/json" : "text/javascript",
-                            "utf-8", new ByteArrayInputStream(
-                            (json ? "{}" : "").getBytes(StandardCharsets.UTF_8)));
+                if (!request.isForMainFrame()) {
+                    String url = request.getUrl() == null ? null : request.getUrl().toString();
+                    if (isAdUrl(url)) {
+                        boolean json = isAdJson(url);
+                        return new WebResourceResponse(json ? "application/json" : "text/javascript",
+                                "utf-8", new ByteArrayInputStream(json ? EMPTY_JSON_BODY : EMPTY_JS_BODY));
+                    }
                 }
                 return null;
             }
@@ -890,10 +877,8 @@ public class MainActivity extends AppCompatActivity {
                     view.postDelayed(scrollToTop, 400);
                     view.postDelayed(scrollToTop, 900);
                 }
-                // Cookie 状态自动纠正：实际已登录但停留在登录页时返回主页。
-                // 但本次若是应用主动进入的，先让 passport 完成 SSO：
-                // 本地残留的 MLOGIN/SUB 会让它立即弹回首页，登录界面始终无法停留
-                if (isOnLoginPage() && isLoggedIn() && !loginEntry) {
+                // 已登录却停留在登录页时返回首页；主动进入登录页时先等待 SSO 完成
+                if (isLoginUrl(url) && isLoggedIn() && !loginEntry) {
                     view.loadUrl(HOME_URL);
                     return;
                 }
@@ -918,7 +903,7 @@ public class MainActivity extends AppCompatActivity {
                 progressBar.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
             }
 
-            /** 网页视频全屏：交给原生容器渲染，并将方向设为横屏 */
+            /** 网页视频全屏由原生容器渲染，方向按视频宽高比确定 */
             @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
                 if (fullscreenContainer != null) {
@@ -937,9 +922,7 @@ public class MainActivity extends AppCompatActivity {
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT));
                 fullscreenCallback = callback;
-                // 网页只会 requestFullscreen，横竖屏由容器决定：不主动设置方向的话，
-                // 视频只铺满竖屏（实测锁定后 screen.orientation 仍是 portrait-primary）。
-                // 使用 SENSOR_* 而不是 *_PORTRAIT/LANDSCAPE 单值：同侧两个朝向都跟随传感器。
+                // 根据视频方向锁定对应朝向，并允许同侧方向随传感器旋转
                 preFullscreenOrientation = getRequestedOrientation();
                 setRequestedOrientation(fullscreenOrientation());
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -962,9 +945,10 @@ public class MainActivity extends AppCompatActivity {
                 try {
                     fileChooserLauncher.launch(params.createIntent());
                 } catch (Exception e) {
-                    // 设备上没有可处理该请求的选择器时，取消本次上传
+                    // 设备上没有可处理该请求的选择器时，完成回调并结束本次上传
                     filePathCallback = null;
-                    return false;
+                    callback.onReceiveValue(null);
+                    return true;
                 }
                 return true;
             }
@@ -984,13 +968,9 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 下拉刷新 / 出错重试都会整页 reload，而 WebView 会**恢复** reload 前的滚动位置：
-     * 实测刷新后停在 scrollY=1767 而不是顶部（信息流本身是全新的、可滚动高度为 0，
-     * 因此用户看到“刷新完停在中间”）。刷新的语义是回到顶部查看新内容，
-     * 所以加载完成后显式归零。
-     * 不能统一使用 history.scrollRestoration='manual'：那会连带破坏
-     * “从正文返回信息流时回到上次位置”。恢复动作可能发生在 load 事件之后，因此补三次，
-     * 已经在顶部时后续调用都是空操作。
+     * 下拉刷新或出错重试后回到页面顶部。
+     * WebView 可能恢复 reload 前的滚动位置，因此在加载完成后分几次将滚动位置归零。
+     * 不使用 history.scrollRestoration，避免影响从正文返回信息流时恢复原位置。
      */
     private boolean resetScrollOnFinish = false;
 
@@ -1014,66 +994,86 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** 注入页面增强脚本:网页主题 + 悬浮导航 + 深色图片修复 + 视频滑动快进快退;幂等 */
-    private void injectPageScripts(WebView view) {
-        // 必须排在最前：后续脚本都要使用 window.BwNative
-        if (bridgeJs == null) {
-            bridgeJs = readAsset("bridge.js");
+    /** 后台预读并合并注入脚本，避免首次 onPageStarted 在 UI 线程读盘与执行多次 IPC */
+    private void warmPageBundles() {
+        Thread worker = new Thread(() -> {
+            try {
+                ensurePageBundles();
+            } catch (Exception ignored) { /* 读取失败时在注入处回退重试 */ }
+        }, "pulse-asset-bundle");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void ensurePageBundles() {
+        if (pageBundleLight != null && pageBundleDark != null) {
+            return;
         }
-        if (!bridgeJs.isEmpty()) {
-            view.evaluateJavascript(bridgeJs, null);
-        }
-        // 媒体分类(真视频 / 动图 / live 图):swipe_seek 与 media_save 共用,必须先于它们
-        if (clipJs == null) {
-            clipJs = readAsset("clip_kind.js");
-        }
-        if (!clipJs.isEmpty()) {
-            view.evaluateJavascript(clipJs, null);
-        }
-        if (themeJs == null) {
-            themeJs = readAsset("theme.js");
-        }
-        if (!themeJs.isEmpty()) {
-            view.evaluateJavascript(themeJs, null);
-        }
-        if (navJs == null) {
-            navJs = readAsset("nav.js");
-        }
-        if (!navJs.isEmpty()) {
-            // 同时告知页面当前登录态：第三方授权页的返回入口按此决定去向
-            view.evaluateJavascript("window.__bwLoggedIn=" + isLoggedIn() + ";" + navJs, null);
-        }
-        if (isDarkTheme()) {
-            if (darkFixJs == null) {
-                darkFixJs = readAsset("dark_fix.js");
+        synchronized (bundleLock) {
+            if (pageBundleLight != null && pageBundleDark != null) {
+                return;
             }
-            if (!darkFixJs.isEmpty()) {
-                view.evaluateJavascript(darkFixJs, null);
-            }
-        }
-        if (seekJs == null) {
-            seekJs = readAsset("swipe_seek.js");
-        }
-        if (!seekJs.isEmpty()) {
-            view.evaluateJavascript(seekJs, null);
-        }
-        if (mediaJs == null) {
-            mediaJs = readAsset("media_save.js");
-        }
-        if (!mediaJs.isEmpty()) {
-            view.evaluateJavascript(mediaJs, null);
+            android.content.res.AssetManager am = getApplicationContext().getAssets();
+            String bridge = readAsset(am, "bridge.js");
+            String clip = readAsset(am, "clip_kind.js");
+            String theme = readAsset(am, "theme.js");
+            String nav = readAsset(am, "nav.js");
+            String darkFix = readAsset(am, "dark_fix.js");
+            String seek = readAsset(am, "swipe_seek.js");
+            String media = readAsset(am, "media_save.js");
+            // bridge 和 clip 必须在最前；dark_fix 保持原先在 nav 之后、播放器脚本之前的顺序
+            pageBundleLight = joinScripts(bridge, clip, theme, nav, seek, media);
+            pageBundleDark = joinScripts(bridge, clip, theme, nav, darkFix, seek, media);
         }
     }
 
-    private String readAsset(String name) {
-        try (InputStream in = getAssets().open(name)) {
+    /** 每个脚本独立 try/catch，保留原先多次 evaluateJavascript 之间的错误隔离 */
+    private static String joinScripts(String... parts) {
+        StringBuilder sb = new StringBuilder();
+        for (String part : parts) {
+            if (part == null || part.isEmpty()) {
+                continue;
+            }
+            sb.append("try{\n").append(part).append("\n}catch(e){}\n");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 注入主题、导航、媒体分类、深色图片修复和播放器增强脚本。
+     * onPageStarted 和 onPageFinished 对同一文档共用 token，第二次注入直接跳过主体执行；
+     * 若 onPageStarted 落在旧文档上，新文档没有该 token，onPageFinished 会正常注入。
+     */
+    private void injectPageScripts(WebView view) {
+        try {
+            ensurePageBundles();
+        } catch (Exception ignored) {
+            return;
+        }
+        String body = isDarkTheme() ? pageBundleDark : pageBundleLight;
+        if (body == null || body.isEmpty()) {
+            return;
+        }
+        if (currentScriptToken <= 0) {
+            currentScriptToken = ++scriptTokenSeq;
+        }
+        int token = currentScriptToken;
+        String script = "window.__bwLoggedIn=" + isLoggedIn()
+                + ";if(window.__bwScriptToken!==" + token + "){"
+                + body
+                + "\nwindow.__bwScriptToken=" + token + ";}";
+        view.evaluateJavascript(script, null);
+    }
+
+    private static String readAsset(android.content.res.AssetManager am, String name) {
+        try (InputStream in = am.open(name)) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
+            byte[] buf = new byte[16384];
             int n;
             while ((n = in.read(buf)) > 0) {
                 out.write(buf, 0, n);
             }
-            return out.toString("UTF-8");
+            return out.toString(StandardCharsets.UTF_8.name());
         } catch (Exception e) {
             return "";
         }
@@ -1098,12 +1098,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 全屏使用哪个方向：横屏视频转横屏，竖屏视频保持竖屏。
-     *
-     * 比例只能由网页上报：onShowCustomView 时原生侧无法看到视频尺寸
-     * （实测容器树只有一个 FrameLayout[0x0] 加一个混淆的渲染视图，VideoView 的
-     * getVideoWidth 在这里既不存在也不公开），而 swipe_seek.js 在按到播放器时会把
-     * `videoWidth/videoHeight` 传过来。无法判断时仍按原有行为横屏。
+     * 根据视频宽高比确定全屏方向：横屏视频使用横屏，竖屏视频保持竖屏。
+     * 视频尺寸由 swipe_seek.js 通过 setVideoAspect 上报；无法取得时默认使用横屏。
      */
     private int fullscreenOrientation() {
         if (lastVideoW > 0 && lastVideoH > 0
@@ -1115,7 +1111,7 @@ public class MainActivity extends AppCompatActivity {
         return ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
     }
 
-    /** 提供给网页 JS 的原生能力桥 */
+    /** 页面可调用的原生功能 */
     private class NativeBridge {
 
         @JavascriptInterface
@@ -1124,13 +1120,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         /**
-         * 全屏看图中长按 live 图：弹出下载菜单。
-         *
-         * 平台的命中测试没有媒体类型（只有 IMAGE/ANCHOR 等类别），`<video>` 上的长按原生
-         * 无法识别，只能由 media_save.js 上报直链。上报后**不直接保存**：
-         * 2026-09-28 用户要求：长按显示菜单，与长按图片一致；
-         * 直接保存会把长按当作确认，误触一次相册中就多一段视频。
-         * （看图器中的真视频长按不弹出菜单，由页面自己按住切换倍速，同一条要求。）
+         * 在看图器中长按 live 图时显示保存菜单。
+         * 地址由 media_save.js 上报，用户确认后再保存；普通视频的长按仍用于调整倍速。
          */
         @JavascriptInterface
         public void mediaMenu(final String url) {
@@ -1138,10 +1129,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         /**
-         * 播放器被按到的那一刻，上报该视频的真实宽高比，供全屏方向使用。
-         *
-         * 与其他桥方法一样在 UI 线程执行：读取侧 fullscreenOrientation 也在同一线程，
-         * 三个字段无需再考虑跨线程读取旧值的问题。
+         * 页面在按下播放器或读取到视频元数据时上报宽高比。
+         * 字段在 UI 线程读写，供 fullscreenOrientation 使用。
          */
         @JavascriptInterface
         public void setVideoAspect(int w, int h) {
@@ -1159,8 +1148,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         /**
-         * 用户主动点击了只有登录后才可用的入口（“我的”）。这是明确的用户意图，
-         * 不受“按返回键跳过登录”和“本次会话已纠正过”这两项自动限制。
+         * 用户主动打开需要登录的入口时，直接进入登录页，
+         * 不受之前跳过登录或自动处理次数的限制。
          */
         @JavascriptInterface
         public void requestLogin() {
@@ -1185,8 +1174,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         /**
-         * 站点看图浮层(.pswp)的开/合。它不产生历史记录,所以系统返回手势必须被原生
-         * 截下来交给页面关它,否则会直接跳出撰写页/信息流。
+         * 同步看图器的开合状态。看图器不会产生历史记录，
+         * 因此原生返回操作需要先通知页面关闭浮层。
          */
         @JavascriptInterface
         public void setGalleryOpen(final boolean open) {
@@ -1200,9 +1189,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         /**
-         * 黑底满屏那两层(视频浮层 / 看图器)的开/合:开着就把系统栏那两条带换成黑。
-         * 与 setGalleryOpen 分开报,是因为那条只管"返回键先关谁"和长按存图,
-         * 而这一层判定还包含视频浮层,两种用途的开关时机不一样。
+         * 视频浮层或看图器打开时，将系统栏区域改为黑色。
+         * 该状态同时用于系统栏样式，不与返回键和长按菜单共用一个标记。
          */
         @JavascriptInterface
         public void setMediaBars(final boolean on) {
@@ -1210,8 +1198,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         /**
-         * 撰写/转发/讨论这类编辑页的开/合。SPA 换路由不会重走 onPageStarted,
-         * 原生自己看不到 URL 变化,所以由页面脚本按路由报过来(与 setGalleryOpen 同一条路子)。
+         * 同步撰写、转发和讨论页的开合状态。
+         * SPA 路由变化不会触发原生页面回调，因此由页面脚本上报。
          */
         @JavascriptInterface
         public void setEditorOpen(final boolean open) {
@@ -1225,10 +1213,8 @@ public class MainActivity extends AppCompatActivity {
         }
 
         /**
-         * 表情面板的视口矩形（CSS px）。面板打开时将该区域从系统返回手势中排除：
-         * 面板左缘距屏幕边只有 ~6dp，起手偏左的右滑会进入手势导航的返回区，轻则
-         * touchcancel 中断翻页，重则整页被返回（见 panelGestureRect 注释）。
-         * w/h 为 0 表示面板已关闭，恢复手势。JS 侧已去重，仅在矩形变化时上报。
+         * 更新表情面板的视口矩形，并将该区域从系统返回手势中排除。
+         * 宽高为 0 表示面板已关闭。页面只在矩形变化时上报。
          */
         @JavascriptInterface
         public void setPanelGesture(final int x, final int y, final int w, final int h) {
@@ -1254,7 +1240,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** 把面板矩形落到 WebView 的手势排除区(视图坐标在 setPanelGesture 里已换算好) */
+    /** 将面板的 CSS 像素坐标换算为 WebView 视图坐标，再更新系统手势排除区 */
     private void applyPanelGesture() {
         if (Build.VERSION.SDK_INT < 29 || webView == null) {
             return;
@@ -1275,16 +1261,16 @@ public class MainActivity extends AppCompatActivity {
                     webView.evaluateJavascript(
                             "try{window.__bwCloseGallery&&window.__bwCloseGallery()}catch(e){}", null);
                 } else if (webView.canGoBack()) {
-                    // 从登录页返回表示本次暂不登录。不记录这一状态时，页面下一次自动纠正会
-                    // 再次把登录页推回来（登录页多半是由应用从首页推进的，历史中存在首页），
-                    // 用户看到“按返回键没有反应，无法退出”
+                    // 从登录页返回时记录跳过状态，避免页面立即再次打开登录页
                     if (isOnLoginPage()) {
                         loginSkipped = true;
+                        loginEntry = false;
                     }
                     webView.goBack();
                 } else if (isOnLoginPage()) {
                     // 未登录暂不登录：允许返回信息流浏览
                     loginSkipped = true;
+                    loginEntry = false;
                     webView.loadUrl(HOME_URL);
                 } else {
                     finish();
@@ -1294,19 +1280,48 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean isOnLoginPage() {
-        String url = webView.getUrl();
-        // 登录流程会在 passport.weibo.cn / passport.weibo.com(SSO) 之间跳转
-        return url != null && (url.contains("passport.weibo.cn")
-                || url.contains("passport.weibo.com") || url.contains("/sso/signin"));
+        return isLoginUrl(webView.getUrl());
+    }
+
+    /** 按域名与路径判断登录页，不因为其他 URL 的查询参数含 passport 或 /sso/signin 而误判 */
+    private static boolean isLoginUrl(String url) {
+        if (url == null) {
+            return false;
+        }
+        Uri uri = Uri.parse(url);
+        if (!isWeiboHttpUri(uri)) {
+            return false;
+        }
+        String host = uri.getHost().toLowerCase(Locale.ROOT);
+        if (host.equals("passport.weibo.cn") || host.equals("passport.weibo.com")
+                || host.equals("login.sina.com.cn")) {
+            return true;
+        }
+        String path = uri.getPath();
+        return path != null && path.startsWith("/sso/signin");
+    }
+
+    /** 登录回跳的完成标志：回到 m.weibo.cn 主站页面且不在 SSO/登录中转路径上 */
+    private static boolean isLoginFlowReturnUrl(String url) {
+        if (url == null) {
+            return false;
+        }
+        Uri uri = Uri.parse(url);
+        String scheme = uri.getScheme();
+        if (!"m.weibo.cn".equalsIgnoreCase(uri.getHost())
+                || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+            return false;
+        }
+        String path = uri.getPath();
+        return path == null || (!path.startsWith("/sso")
+                && !pathHasPrefix(path, "/login") && !pathHasPrefix(path, "/signin"));
     }
 
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         webView.saveState(outState);
-        // 深浅色切换会重建 Activity（uiMode 不在 configChanges 中）。这四个标记丢失后，
-        // “暂不登录”会被自动纠正逻辑覆盖、两个阶段的纠正防循环计数归零、正在进行的 SSO 流程
-        // 会被首帧自动纠正弹回首页，用户表现为切换深色模式后被送去重新登录
+        // 深浅色切换会重建 Activity，保存登录相关标记，避免重复跳转或重新登录
         outState.putBoolean(STATE_LOGIN_SKIPPED, loginSkipped);
         outState.putBoolean(STATE_LOGIN_SOFT_TRIED, loginSoftTried);
         outState.putBoolean(STATE_LOGIN_HARD_TRIED, loginHardTried);
@@ -1315,7 +1330,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
-        // Cookie 写入磁盘是异步的：退到后台时补充一次，避免进程被系统回收时刚登录的会话尚未写入磁盘
+        // Cookie 异步写入磁盘，进入后台时再执行一次，避免进程回收后丢失登录会话
         CookieManager.getInstance().flush();
         webView.onPause();
         super.onPause();
@@ -1331,7 +1346,34 @@ public class MainActivity extends AppCompatActivity {
     protected void onDestroy() {
         // 从最近任务列表移除时 onPause 不一定执行，这里再补充一次
         CookieManager.getInstance().flush();
-        webView.destroy();
+        if (filePathCallback != null) {
+            ValueCallback<Uri[]> cb = filePathCallback;
+            filePathCallback = null;
+            cb.onReceiveValue(null);
+        }
+        if (webView != null) {
+            webView.removeCallbacks(scrollToTop);
+            webView.stopLoading();
+            if (fullscreenContainer != null) {
+                ((ViewGroup) getWindow().getDecorView()).removeView(fullscreenContainer);
+                fullscreenContainer = null;
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                if (fullscreenCallback != null) {
+                    try {
+                        fullscreenCallback.onCustomViewHidden();
+                    } catch (Exception ignored) { /* 销毁阶段忽略播放器回调异常 */ }
+                    fullscreenCallback = null;
+                }
+            }
+            ViewGroup parent = webView.getParent() instanceof ViewGroup
+                    ? (ViewGroup) webView.getParent() : null;
+            if (parent != null) {
+                parent.removeView(webView);
+            }
+            webView.setWebChromeClient(null);
+            webView.setWebViewClient(null);
+            webView.destroy();
+        }
         super.onDestroy();
     }
 }
